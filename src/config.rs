@@ -25,6 +25,10 @@ pub(crate) struct Config {
     pub(crate) direction: Direction,
     pub(crate) cover: bool,
     pub(crate) preload: usize,
+    #[serde(deserialize_with = "positive_pages")]
+    pub(crate) full_page_jump: usize,
+    #[serde(deserialize_with = "positive_pages")]
+    pub(crate) half_page_jump: usize,
     pub(crate) slideshow_seconds: u64,
     pub(crate) slideshow_always_on_top: bool,
     pub(crate) auto_update: bool,
@@ -41,6 +45,8 @@ impl Default for Config {
             direction: Direction::Rtl,
             cover: true,
             preload: 4,
+            full_page_jump: 10,
+            half_page_jump: 5,
             slideshow_seconds: 5,
             slideshow_always_on_top: true,
             auto_update: true,
@@ -118,5 +124,39 @@ impl Config {
             }
         }
         Ok(config)
+    }
+}
+
+fn positive_pages<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let pages = usize::deserialize(deserializer)?;
+    if pages == 0 {
+        return Err(serde::de::Error::custom("page jump must be positive"));
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_jump_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!((config.full_page_jump, config.half_page_jump), (10, 5));
+        std::fs::write(&path, "full_page_jump = 17\nhalf_page_jump = 1\n[move]\nb = 'back'\nd = 'down'\ni = 'in'\n1 = 'one'").unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!((config.full_page_jump, config.half_page_jump), (17, 1));
+        assert_eq!(config.move_keys.len(), 4);
+        for key in ["full_page_jump", "half_page_jump"] {
+            for value in ["0", "-1", "1.5", "'2'", "true"] {
+                let input = format!("{key} = {value}");
+                assert!(toml::from_str::<Config>(&input).is_err(), "{input}");
+                std::fs::write(&path, &input).unwrap();
+                assert!(Config::load(Some(&path)).is_err(), "{input}");
+            }
+        }
     }
 }

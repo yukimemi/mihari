@@ -273,10 +273,29 @@ impl Viewer {
                     matches!(action, Action::ShiftSpreadForward),
                 );
             }
-            Action::FirstPrefix => self.album.select(0),
-            Action::Last => self
-                .album
-                .select(self.album.pages().len().saturating_sub(1)),
+            Action::FirstPrefix => {
+                self.album.jump_to(0, self.spread, self.config.cover);
+            }
+            Action::Last => {
+                self.album.jump_to(
+                    self.album.pages().len().saturating_sub(1),
+                    self.spread,
+                    self.config.cover,
+                );
+            }
+            Action::PageJump { forward, full } => {
+                let count = if full {
+                    self.config.full_page_jump
+                } else {
+                    self.config.half_page_jump
+                };
+                self.album
+                    .jump_pages(count, forward, self.spread, self.config.cover);
+            }
+            Action::JumpHistory { forward } => {
+                self.album
+                    .traverse_jumps(forward, self.spread, self.config.cover);
+            }
             Action::OpenFile | Action::OpenFolder => {
                 if let Err(error) = self.open(ctx, frame, matches!(action, Action::OpenFolder)) {
                     self.notice = Some(format!("Open failed: {error}"));
@@ -434,6 +453,15 @@ impl Viewer {
     fn paint_help(&self, painter: &Painter, canvas: Rect) {
         let lines = [
             "h / k  previous    j / l  next    gg / G  first / last",
+            &format!(
+                "Ctrl-f / Ctrl-b  forward / back {} pages",
+                self.config.full_page_jump
+            ),
+            &format!(
+                "Ctrl-d / Ctrl-u  forward / back {} pages",
+                self.config.half_page_jump
+            ),
+            "Ctrl-o / Ctrl-i  older / newer jump",
             "o  open image / archive    O  open folder",
             "v  spread    r  reading direction    Tab  select page",
             "[ / ]  shift spread back / forward by one page",

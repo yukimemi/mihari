@@ -63,6 +63,8 @@ pub(crate) struct Album {
     active: usize,
     spread_shifted: bool,
     history: Vec<Move>,
+    jump_back: Vec<usize>,
+    jump_forward: Vec<usize>,
 }
 
 impl Album {
@@ -267,6 +269,86 @@ impl Album {
         true
     }
 
+    pub(crate) fn jump_to(&mut self, index: usize, spread: bool, cover: bool) -> bool {
+        let before = self.visible(spread, cover);
+        let old = self.active;
+        self.select(index);
+        if self.visible(spread, cover) != before {
+            Self::push_jump(&mut self.jump_back, self.pages[old].id);
+            self.jump_forward.clear();
+        }
+        self.active != old
+    }
+
+    pub(crate) fn jump_pages(
+        &mut self,
+        count: usize,
+        forward: bool,
+        spread: bool,
+        cover: bool,
+    ) -> bool {
+        let visible = self.visible(spread, cover);
+        if visible.is_empty() || count == 0 {
+            return false;
+        }
+        let mut target = if forward {
+            self.active.saturating_add(count).min(self.pages.len() - 1)
+        } else {
+            self.active.saturating_sub(count)
+        };
+        if visible.contains(&target) {
+            target = if forward {
+                if visible.end == self.pages.len() {
+                    return false;
+                }
+                visible.end
+            } else {
+                let Some(previous) = visible.start.checked_sub(1) else {
+                    return false;
+                };
+                previous
+            };
+        }
+        self.jump_to(target, spread, cover)
+    }
+
+    pub(crate) fn traverse_jumps(&mut self, forward: bool, spread: bool, cover: bool) -> bool {
+        let visible = self.visible(spread, cover);
+        if visible.is_empty() {
+            return false;
+        }
+        let old = self.active;
+        loop {
+            let stack = if forward {
+                &mut self.jump_forward
+            } else {
+                &mut self.jump_back
+            };
+            let Some(id) = stack.pop() else {
+                return false;
+            };
+            let Some(index) = self.pages.iter().position(|page| page.id == id) else {
+                continue;
+            };
+            if visible.contains(&index) {
+                continue;
+            }
+            let opposite = if forward {
+                &mut self.jump_back
+            } else {
+                &mut self.jump_forward
+            };
+            Self::push_jump(opposite, self.pages[old].id);
+            self.select(index);
+            return true;
+        }
+    }
+
+    fn push_jump(stack: &mut Vec<usize>, id: usize) {
+        if stack.last() != Some(&id) {
+            stack.push(id);
+        }
+    }
     pub(crate) fn select(&mut self, index: usize) {
         self.active = index.min(self.pages.len().saturating_sub(1));
     }
@@ -286,6 +368,8 @@ impl Album {
         fs::create_dir_all(folder)?;
         let destination = folder.canonicalize()?.join(page.path.file_name().unwrap());
         move_file(&page.path, &destination)?;
+        self.jump_back.retain(|&id| id != page.id);
+        self.jump_forward.retain(|&id| id != page.id);
 
         let page = self.pages.remove(index);
         self.history.push(Move {
@@ -374,4 +458,104 @@ fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
             ),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album(len: usize) -> Album {
+        Album {
+            pages: (0..len)
+                .map(|id| Page {
+                    id,
+                    path: PathBuf::new(),
+                })
+                .collect(),
+            ..Album::default()
+        }
+    }
+
+    #[test]
+    fn single_page_jumps_and_history_branch() {
+        let mut a = album(21);
+        assert!(a.jump_pages(10, true, false, true));
+        assert_eq!(a.active(), 10);
+        assert!(a.jump_pages(5, false, false, true));
+        assert_eq!(a.active(), 5);
+        assert!(a.jump_pages(usize::MAX, true, false, true));
+        assert_eq!(a.active(), 20);
+        assert!(!a.jump_pages(10, true, false, true));
+        assert!(a.traverse_jumps(false, false, true));
+        assert_eq!(a.active(), 5);
+        assert!(a.traverse_jumps(false, false, true));
+        assert_eq!(a.active(), 10);
+        assert!(a.traverse_jumps(true, false, true));
+        assert_eq!(a.active(), 5);
+        assert!(!a.jump_to(5, false, true));
+        assert!(a.traverse_jumps(true, false, true));
+        assert_eq!(a.active(), 20);
+        assert!(a.traverse_jumps(false, false, true));
+        assert!(a.jump_to(0, false, true));
+        assert!(!a.traverse_jumps(true, false, true));
+        assert!(a.traverse_jumps(false, false, true));
+        assert_eq!(a.active(), 5);
+    }
+
+    #[test]
+    fn spread_jumps_preserve_active_offset_and_pairing() {
+        for cover in [false, true] {
+            let mut a = album(20);
+            let first = usize::from(cover);
+            a.select(first);
+            assert!(a.jump_pages(1, true, true, cover));
+            assert_eq!(a.visible(true, cover), first + 2..first + 4);
+            assert!(a.jump_pages(5, true, true, cover));
+            assert_eq!(a.active(), first + 7);
+            assert!(a.jump_pages(5, false, true, cover));
+            assert_eq!(a.active(), first + 2);
+            assert!(a.shift_spread(cover, true));
+            assert!(a.jump_pages(1, true, true, cover));
+            assert_eq!(a.visible(true, cover), first + 5..first + 7);
+            assert!(a.jump_pages(usize::MAX, false, true, cover));
+            assert_eq!(a.active(), 0);
+            assert!(!a.jump_pages(1, false, true, cover));
+            assert!(a.jump_pages(usize::MAX, true, true, cover));
+            assert_eq!(a.active(), 19);
+            assert!(!a.jump_pages(1, true, true, cover));
+        }
+        for len in [0, 1, 2] {
+            let mut a = album(len);
+            assert!(!a.jump_pages(10, true, true, false));
+            assert!(!a.traverse_jumps(false, true, false));
+        }
+    }
+
+    #[test]
+    fn history_uses_stable_ids_after_moves_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            fs::write(dir.path().join(format!("{i}.png")), []).unwrap();
+        }
+        let mut a = Album::open(dir.path(), false).unwrap();
+        a.jump_to(2, false, false);
+        a.jump_to(4, false, false);
+        a.select(2);
+        a.move_active(&dir.path().join("sorted")).unwrap();
+        a.select(3);
+        assert!(a.traverse_jumps(false, false, false));
+        assert_eq!(a.active(), 0);
+        assert!(a.traverse_jumps(true, false, false));
+        assert_eq!(a.pages()[a.active()].path.file_name().unwrap(), "4.png");
+        a.undo().unwrap();
+        assert_eq!(a.active(), 2);
+        assert!(a.traverse_jumps(false, false, false));
+        assert_eq!(a.active(), 0);
+        assert!(!a.traverse_jumps(false, false, false));
+        assert!(
+            !Album::open(dir.path(), false)
+                .unwrap()
+                .traverse_jumps(false, false, false)
+        );
+    }
 }

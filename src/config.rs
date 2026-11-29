@@ -25,6 +25,8 @@ pub(crate) struct Config {
     pub(crate) direction: Direction,
     pub(crate) cover: bool,
     pub(crate) preload: usize,
+    pub(crate) full_page_jump: usize,
+    pub(crate) half_page_jump: usize,
     pub(crate) slideshow_seconds: u64,
     pub(crate) slideshow_always_on_top: bool,
     pub(crate) auto_update: bool,
@@ -41,6 +43,8 @@ impl Default for Config {
             direction: Direction::Rtl,
             cover: true,
             preload: 4,
+            full_page_jump: 10,
+            half_page_jump: 5,
             slideshow_seconds: 5,
             slideshow_always_on_top: true,
             auto_update: true,
@@ -88,6 +92,14 @@ impl Config {
         let mut config: Self = toml::Value::Table(table).try_into()?;
         ensure!(config.preload <= 8, "preload must be between 0 and 8");
         ensure!(
+            config.full_page_jump > 0,
+            "full_page_jump must be at least 1"
+        );
+        ensure!(
+            config.half_page_jump > 0,
+            "half_page_jump must be at least 1"
+        );
+        ensure!(
             (1..=86_400).contains(&config.slideshow_seconds),
             "slideshow_seconds must be between 1 and 86400"
         );
@@ -118,5 +130,31 @@ impl Config {
             }
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_jump_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!((config.full_page_jump, config.half_page_jump), (10, 5));
+        std::fs::write(&path, "full_page_jump = 17\nhalf_page_jump = 1\n[move]\nb = 'back'\nd = 'down'\ni = 'in'\n1 = 'one'").unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!((config.full_page_jump, config.half_page_jump), (17, 1));
+        assert_eq!(config.move_keys.len(), 4);
+        for key in ["full_page_jump", "half_page_jump"] {
+            for value in ["0", "-1", "1.5", "'2'", "true"] {
+                let input = format!("{key} = {value}");
+                std::fs::write(&path, &input).unwrap();
+                let error = Config::load(Some(&path)).err().expect(&input);
+                assert!(format!("{error:#}").contains(key), "{input}: {error:#}");
+            }
+        }
     }
 }

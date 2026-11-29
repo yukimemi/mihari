@@ -26,6 +26,8 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | --- | --- |
 | `h` / `k`, `j` / `l` | Previous, next |
 | `gg`, `G` | First, last |
+| `Ctrl-f` / `Ctrl-b`, `Ctrl-d` / `Ctrl-u` | Forward / back by full or half page jump |
+| `Ctrl-o` / `Ctrl-i` | Older / newer jump in the current album |
 | `o`, `O` | Open an image or ZIP/CBZ archive, open a folder |
 | `v`, `r` | Toggle spreads, reverse reading direction |
 | `[`, `]` | Shift the current spread back or forward by one page |
@@ -36,6 +38,8 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `?` / `F1`, `q` | Help, quit |
 
 In spread mode, `[` and `]` change the page pairing. For example, `]` shifts pages 2–3 to 3–4, and `l` then advances to 5–6. The adjusted pairing stays in effect until you shift it again or open another album.
+
+Page jumps count source images from the selected page, regardless of reading direction. In spread mode they preserve the current pairing and move to the adjacent spread if the target would remain in the current spread. Jumps stop at album bounds without opening another archive. Page jumps and `gg` / `G` record the previous location when the visible page or spread changes; a new jump discards newer history. Opening another album resets jump history. Moved images are removed from history even if restored by undo.
 
 Moves and undos never overwrite existing files. You can undo multiple moves until you open another album or quit. The slideshow loops and restores the pre-slideshow window level when stopped. Always-on-top is not supported on Wayland.
 
@@ -73,6 +77,8 @@ spread = true                   # Default: false
 direction = 'rtl'              # 'rtl' or 'ltr'
 cover = true                    # Show the first page by itself in spread mode
 preload = 4                    # Pages ahead (0–8); when enabled, also keeps up to two behind
+full_page_jump = 10            # Ctrl-f / Ctrl-b, positive source page count
+half_page_jump = 5             # Ctrl-d / Ctrl-u, positive source page count
 slideshow_seconds = 5
 slideshow_always_on_top = true
 auto_update = true              # Set to false to skip automatic updates

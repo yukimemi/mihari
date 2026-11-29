@@ -25,9 +25,7 @@ pub(crate) struct Config {
     pub(crate) direction: Direction,
     pub(crate) cover: bool,
     pub(crate) preload: usize,
-    #[serde(deserialize_with = "positive_pages")]
     pub(crate) full_page_jump: usize,
-    #[serde(deserialize_with = "positive_pages")]
     pub(crate) half_page_jump: usize,
     pub(crate) slideshow_seconds: u64,
     pub(crate) slideshow_always_on_top: bool,
@@ -93,6 +91,8 @@ impl Config {
         table.remove("vars");
         let mut config: Self = toml::Value::Table(table).try_into()?;
         ensure!(config.preload <= 8, "preload must be between 0 and 8");
+        ensure!(config.full_page_jump > 0, "full_page_jump must be at least 1");
+        ensure!(config.half_page_jump > 0, "half_page_jump must be at least 1");
         ensure!(
             (1..=86_400).contains(&config.slideshow_seconds),
             "slideshow_seconds must be between 1 and 86400"
@@ -127,14 +127,6 @@ impl Config {
     }
 }
 
-fn positive_pages<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
-    let pages = usize::deserialize(deserializer)?;
-    if pages == 0 {
-        return Err(serde::de::Error::custom("page jump must be positive"));
-    }
-    Ok(pages)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,9 +145,9 @@ mod tests {
         for key in ["full_page_jump", "half_page_jump"] {
             for value in ["0", "-1", "1.5", "'2'", "true"] {
                 let input = format!("{key} = {value}");
-                assert!(toml::from_str::<Config>(&input).is_err(), "{input}");
                 std::fs::write(&path, &input).unwrap();
-                assert!(Config::load(Some(&path)).is_err(), "{input}");
+                let error = Config::load(Some(&path)).err().expect(&input);
+                assert!(format!("{error:#}").contains(key), "{input}: {error:#}");
             }
         }
     }

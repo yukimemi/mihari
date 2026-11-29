@@ -43,6 +43,7 @@ pub(crate) struct Viewer {
     help: bool,
     next_archive: Option<NextArchivePrompt>,
     sort_help: String,
+    jump_help: [String; 2],
     notice: Option<String>,
     status: String,
 }
@@ -55,6 +56,16 @@ impl Viewer {
             let keys: Vec<_> = config.move_keys.keys().map(char::to_string).collect();
             format!("{}  move selected  /  u  undo", keys.join(", "))
         };
+        let jump_help = [
+            format!(
+                "Ctrl-f / Ctrl-b  forward / back {} pages",
+                config.full_page_jump
+            ),
+            format!(
+                "Ctrl-d / Ctrl-u  forward / back {} pages",
+                config.half_page_jump
+            ),
+        ];
         let mut viewer = Self {
             album,
             loader: Loader::new(ctx.clone())?,
@@ -68,6 +79,7 @@ impl Viewer {
             help: false,
             next_archive: None,
             sort_help,
+            jump_help,
             notice: None,
             status: String::new(),
         };
@@ -453,14 +465,8 @@ impl Viewer {
     fn paint_help(&self, painter: &Painter, canvas: Rect) {
         let lines = [
             "h / k  previous    j / l  next    gg / G  first / last",
-            &format!(
-                "Ctrl-f / Ctrl-b  forward / back {} pages",
-                self.config.full_page_jump
-            ),
-            &format!(
-                "Ctrl-d / Ctrl-u  forward / back {} pages",
-                self.config.half_page_jump
-            ),
+            &self.jump_help[0],
+            &self.jump_help[1],
             "Ctrl-o / Ctrl-i  older / newer jump",
             "o  open image / archive    O  open folder",
             "v  spread    r  reading direction    Tab  select page",

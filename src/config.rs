@@ -91,8 +91,14 @@ impl Config {
         table.remove("vars");
         let mut config: Self = toml::Value::Table(table).try_into()?;
         ensure!(config.preload <= 8, "preload must be between 0 and 8");
-        ensure!(config.full_page_jump > 0, "full_page_jump must be at least 1");
-        ensure!(config.half_page_jump > 0, "half_page_jump must be at least 1");
+        ensure!(
+            config.full_page_jump > 0,
+            "full_page_jump must be at least 1"
+        );
+        ensure!(
+            config.half_page_jump > 0,
+            "half_page_jump must be at least 1"
+        );
         ensure!(
             (1..=86_400).contains(&config.slideshow_seconds),
             "slideshow_seconds must be between 1 and 86400"

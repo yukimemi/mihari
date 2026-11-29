@@ -157,7 +157,10 @@ fn read_size(path: &Path, default: usize) -> usize {
 
 pub(crate) fn save_size(size: usize) -> std::io::Result<()> {
     let Some(path) = size_path() else {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No local settings directory",
+        ));
     };
     write_size(&path, size)
 }

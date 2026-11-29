@@ -34,6 +34,7 @@ struct NextArchivePrompt {
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
+    thumbs: Loader,
     config: Config,
     spread: bool,
     direction: Direction,
@@ -73,6 +74,7 @@ impl Viewer {
         let mut viewer = Self {
             album,
             loader: Loader::new(ctx.clone())?,
+            thumbs: Loader::new(ctx.clone())?,
             spread: config.spread,
             direction: config.direction,
             config,
@@ -177,6 +179,7 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.loader.clear();
+        self.thumbs.clear();
         Ok(())
     }
 
@@ -322,7 +325,6 @@ impl Viewer {
             Action::Gallery => {
                 self.stop_slideshow(ctx);
                 self.gallery = Some(Gallery::new(self.album.active(), self.thumbnail_size));
-                self.loader.clear();
             }
             Action::Spread => self.spread = !self.spread,
             Action::Direction => {
@@ -391,13 +393,24 @@ impl Viewer {
         let Some(gallery) = &mut self.gallery else {
             return;
         };
+        if self.help {
+            if matches!(action, GalleryAction::Help | GalleryAction::Back) {
+                self.help = false;
+            }
+            return;
+        }
+        if action == GalleryAction::Help {
+            self.help = true;
+            return;
+        }
+        self.notice = None;
         if matches!(action, GalleryAction::Open | GalleryAction::Back) {
             if action == GalleryAction::Open && !self.album.pages().is_empty() {
                 self.album.select(gallery.selected);
             }
             self.gallery = None;
             self.g_pending = false;
-            self.loader.clear();
+            self.thumbs.clear();
             self.refresh_status(ctx);
             return;
         }
@@ -411,8 +424,10 @@ impl Viewer {
         gallery.apply(action, &layout);
         if gallery.size != self.thumbnail_size {
             self.thumbnail_size = gallery.size;
-            self.loader.clear();
-            let _ = crate::config::save_size(gallery.size);
+            self.thumbs.clear();
+            if let Err(error) = crate::config::save_size(gallery.size) {
+                self.notice = Some(format!("Saving thumbnail size failed: {error}"));
+            }
         }
     }
 
@@ -420,10 +435,13 @@ impl Viewer {
         let gallery = self.gallery.as_mut().unwrap();
         let pages = self.album.pages();
         let layout = Layout::new(canvas.width(), canvas.height(), gallery.size, pages.len());
-        gallery.reveal(&layout);
+        gallery.sync(&layout);
+        if !self.help {
+            gallery.scroll_by(-ui.input(|input| input.smooth_scroll_delta.y), &layout);
+        }
         let visible = layout.visible(gallery.top);
         let retained = layout.overscan(gallery.top);
-        self.loader.update_range(
+        self.thumbs.update_range(
             ui.ctx(),
             &self.album,
             visible,
@@ -451,7 +469,7 @@ impl Viewer {
             Self::paint_page(
                 &painter,
                 cell.shrink(3_f32.min(layout.cell / 4.)),
-                self.loader.get(pages[index].id),
+                self.thumbs.get(pages[index].id),
             );
             if index == gallery.selected {
                 painter.rect_stroke(
@@ -465,7 +483,7 @@ impl Viewer {
         let painter = ui.painter_at(footer);
         painter.rect_filled(footer, 0., Color32::from_gray(29));
         let status = format!(
-            "Gallery  ·  {} / {}  ·  {} px  ·  Enter open / Esc back / +/- size",
+            "Gallery  ·  {} / {}  ·  {} px  ·  Enter open / Esc back / ? help",
             if pages.is_empty() {
                 0
             } else {
@@ -477,10 +495,15 @@ impl Viewer {
         painter.text(
             pos2(footer.left() + 9., footer.center().y),
             Align2::LEFT_CENTER,
-            status,
+            self.notice.as_deref().unwrap_or(&status),
             FontId::proportional(13.),
             TEXT,
         );
+        if self.help {
+            let painter = ui.painter_at(canvas);
+            painter.rect_filled(canvas, 0., BACKGROUND);
+            self.paint_help(&painter, canvas);
+        }
     }
 
     fn set_fullscreen(&mut self, ctx: &Context, fullscreen: bool) {
@@ -570,7 +593,13 @@ impl Viewer {
     }
 
     fn paint_help(&self, painter: &Painter, canvas: Rect) {
-        let lines = [
+        let gallery_lines = [
+            "j / k  down / up    l / m  right / left    gg / G  first / last",
+            "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
+            "Mouse wheel  scroll    Enter  open selected    Esc  return",
+            "? / F1 / Esc  close help",
+        ];
+        let viewer_lines = [
             "h / k  previous    j / l  next    gg / G  first / last",
             &self.jump_help[0],
             &self.jump_help[1],
@@ -578,16 +607,19 @@ impl Viewer {
             "o  open image / archive    O  open folder",
             "v  spread    r  reading direction    Tab  select page",
             "[ / ]  shift spread back / forward by one page",
-            "Enter  gallery    j/k/l/m  down/up/right/left",
-            "Gallery: gg/G  first/last    Ctrl+d/u  half-page    +/-  size",
-            "Gallery: Enter  open    Esc  return",
+            "Enter  gallery",
             &self.sort_help,
             "s  slideshow    t  always on top    f  fullscreen",
             "? / F1 / Esc  close help    q  quit",
         ];
+        let lines: &[&str] = if self.gallery.is_some() {
+            &gallery_lines
+        } else {
+            &viewer_lines
+        };
         let height = 21.;
         let start = canvas.center().y - height * (lines.len() - 1) as f32 / 2.;
-        for (index, line) in lines.into_iter().enumerate() {
+        for (index, &line) in lines.iter().enumerate() {
             painter.text(
                 pos2(canvas.center().x, start + index as f32 * height),
                 Align2::CENTER_CENTER,
@@ -735,6 +767,13 @@ mod tests {
         )?;
         viewer.album.select(1);
         viewer.gallery = Some(Gallery::new(2, 160));
+        viewer.gallery_key(GalleryAction::Help, &ctx);
+        assert!(viewer.help);
+        viewer.gallery_key(GalleryAction::Down, &ctx);
+        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 2);
+        viewer.gallery_key(GalleryAction::Back, &ctx);
+        assert!(!viewer.help);
+        assert!(viewer.gallery.is_some());
         viewer.gallery_key(GalleryAction::Back, &ctx);
         assert_eq!(viewer.album.active(), 1);
         assert!(viewer.gallery.is_none());

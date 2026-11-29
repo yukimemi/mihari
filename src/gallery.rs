@@ -20,6 +20,7 @@ pub(crate) enum GalleryAction {
     Smaller,
     Open,
     Back,
+    Help,
 }
 
 impl GalleryAction {
@@ -55,11 +56,13 @@ impl GalleryAction {
             (Key::Minus, false) => Self::Smaller,
             (Key::Enter, false) if !repeat => Self::Open,
             (Key::Escape, false) if !repeat => Self::Back,
+            (Key::F1 | Key::Questionmark, _) | (Key::Slash, true) if !repeat => Self::Help,
             _ => return None,
         })
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Layout {
     pub(crate) columns: usize,
     pub(crate) cell: f32,
@@ -105,6 +108,9 @@ pub(crate) struct Gallery {
     pub(crate) top: usize,
     pub(crate) size: usize,
     pending: bool,
+    last_layout: Option<Layout>,
+    reveal_pending: bool,
+    wheel_delta: f32,
 }
 
 impl Gallery {
@@ -114,6 +120,9 @@ impl Gallery {
             top: 0,
             size,
             pending: false,
+            last_layout: None,
+            reveal_pending: true,
+            wheel_delta: 0.,
         }
     }
 
@@ -127,18 +136,43 @@ impl Gallery {
         self.top = self.top.min(layout.rows.saturating_sub(layout.full_rows));
     }
 
+    pub(crate) fn sync(&mut self, layout: &Layout) {
+        if self.reveal_pending || self.last_layout != Some(*layout) {
+            self.reveal(layout);
+            self.last_layout = Some(*layout);
+            self.reveal_pending = false;
+            self.wheel_delta = 0.;
+        }
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: f32, layout: &Layout) {
+        self.wheel_delta += delta;
+        let rows = (self.wheel_delta / layout.pitch) as isize;
+        self.wheel_delta %= layout.pitch;
+        self.top = self
+            .top
+            .saturating_add_signed(rows)
+            .min(layout.rows.saturating_sub(layout.full_rows));
+    }
+
     pub(crate) fn apply(&mut self, action: GalleryAction, layout: &Layout) {
         use GalleryAction::*;
         let pending = std::mem::take(&mut self.pending);
         let half = (layout.full_rows / 2).max(1) * layout.columns;
         let index = self.selected;
         self.selected = match action {
-            Down => index.saturating_add(layout.columns),
-            Up => index.saturating_sub(layout.columns),
+            Down if index / layout.columns + 1 < layout.rows => {
+                index.saturating_add(layout.columns)
+            }
+            Up if index >= layout.columns => index - layout.columns,
             Right => index.saturating_add(1),
             Left => index.saturating_sub(1),
-            HalfDown => index.saturating_add(half),
-            HalfUp => index.saturating_sub(half),
+            HalfDown if index / layout.columns + 1 < layout.rows => {
+                index.saturating_add(half)
+            }
+            HalfUp if index >= layout.columns => {
+                index.saturating_sub(half).max(index % layout.columns)
+            }
             FirstPrefix if pending => 0,
             FirstPrefix => {
                 self.pending = true;
@@ -157,9 +191,10 @@ impl Gallery {
                 }];
                 index
             }
-            Open | Back => index,
+            _ => index,
         }
         .min(layout.len.saturating_sub(1));
+        self.reveal_pending = true;
     }
 }
 
@@ -175,11 +210,18 @@ mod tests {
         for (action, expected) in [
             (Down, 5),
             (Down, 7),
+            (Down, 7),
+            (Left, 6),
+            (Down, 6),
+            (HalfDown, 6),
             (Right, 7),
             (Up, 4),
             (Left, 3),
-            (HalfUp, 0),
-            (HalfDown, 3),
+            (Up, 0),
+            (Right, 1),
+            (Up, 1),
+            (HalfUp, 1),
+            (HalfDown, 4),
             (Last, 7),
             (FirstPrefix, 7),
             (FirstPrefix, 0),
@@ -187,6 +229,20 @@ mod tests {
             gallery.apply(action, &layout);
             assert_eq!(gallery.selected, expected);
         }
+    }
+
+    #[test]
+    fn wheel_scroll_preserves_selection_until_keyboard_navigation() {
+        let layout = Layout::new(504., 336., 160, 100);
+        let mut gallery = Gallery::new(1, 160);
+        gallery.sync(&layout);
+        gallery.scroll_by(layout.pitch * 4., &layout);
+        gallery.sync(&layout);
+        assert_eq!(gallery.top, 4);
+        assert_eq!(gallery.selected, 1);
+        gallery.apply(Down, &layout);
+        gallery.sync(&layout);
+        assert!(layout.visible(gallery.top).contains(&4));
     }
 
     #[test]

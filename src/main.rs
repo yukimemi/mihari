@@ -1,6 +1,7 @@
 mod album;
 mod app;
 mod config;
+mod gallery;
 mod input;
 mod loader;
 mod update;

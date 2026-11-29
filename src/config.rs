@@ -30,6 +30,7 @@ pub(crate) struct Config {
     pub(crate) slideshow_seconds: u64,
     pub(crate) slideshow_always_on_top: bool,
     pub(crate) auto_update: bool,
+    pub(crate) thumbnail_size: usize,
     #[serde(rename = "move")]
     pub(crate) move_keys: BTreeMap<char, PathBuf>,
 }
@@ -48,6 +49,7 @@ impl Default for Config {
             slideshow_seconds: 5,
             slideshow_always_on_top: true,
             auto_update: true,
+            thumbnail_size: 160,
             move_keys: BTreeMap::new(),
         }
     }
@@ -100,6 +102,10 @@ impl Config {
             "half_page_jump must be at least 1"
         );
         ensure!(
+            crate::gallery::SIZES.contains(&config.thumbnail_size),
+            "thumbnail_size must be one of 96, 128, 160, 224, 320"
+        );
+        ensure!(
             (1..=86_400).contains(&config.slideshow_seconds),
             "slideshow_seconds must be between 1 and 86400"
         );
@@ -133,6 +139,39 @@ impl Config {
     }
 }
 
+fn size_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("mihari-state").join("thumbnail-size"))
+}
+
+pub(crate) fn saved_size(default: usize) -> usize {
+    size_path().map_or(default, |path| read_size(&path, default))
+}
+
+fn read_size(path: &Path, default: usize) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|size| crate::gallery::SIZES.contains(size))
+        .unwrap_or(default)
+}
+
+pub(crate) fn save_size(size: usize) -> std::io::Result<()> {
+    let Some(path) = size_path() else {
+        return Ok(());
+    };
+    write_size(&path, size)
+}
+
+fn write_size(path: &Path, size: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(file, "{size}")?;
+    file.persist(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +195,19 @@ mod tests {
                 assert!(format!("{error:#}").contains(key), "{input}: {error:#}");
             }
         }
+    }
+
+    #[test]
+    fn gallery_size_persists_and_invalid_state_falls_back() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state").join("thumbnail-size");
+        assert_eq!(read_size(&path, 128), 128);
+        write_size(&path, 224)?;
+        assert_eq!(read_size(&path, 128), 224);
+        write_size(&path, 96)?;
+        assert_eq!(read_size(&path, 128), 96);
+        std::fs::write(&path, "broken")?;
+        assert_eq!(read_size(&path, 128), 128);
+        Ok(())
     }
 }

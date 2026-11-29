@@ -93,6 +93,20 @@ impl Loader {
             (start, end)
         };
 
+        self.update_range(ctx, album, start..end, behind..ahead, MAX_TEXTURE_SIDE);
+    }
+
+    pub(crate) fn update_range(
+        &mut self,
+        ctx: &egui::Context,
+        album: &Album,
+        visible: Range<usize>,
+        retained: Range<usize>,
+        limit: usize,
+    ) {
+        let pages = album.pages();
+        let (start, end) = (visible.start, visible.end);
+        let (behind, ahead) = (retained.start, retained.end);
         let mut keep_pending = false;
         for page in &pages[behind..ahead] {
             if let Some(entry) = self.cache.get_mut(&page.id) {
@@ -103,9 +117,7 @@ impl Loader {
         self.cache
             .retain(|_, entry| std::mem::take(&mut entry.keep));
 
-        let max_side = ctx
-            .input(|input| input.max_texture_side)
-            .min(MAX_TEXTURE_SIDE);
+        let max_side = ctx.input(|input| input.max_texture_side).min(limit);
         if let Some(id) = self.pending {
             if !keep_pending {
                 self.cancelled.store(true, Ordering::Relaxed);
@@ -146,8 +158,9 @@ impl Loader {
         if self.stopped || max_side == 0 {
             return;
         }
-        if let Some(page) = pages[start..ahead]
+        if let Some(page) = pages[start..end]
             .iter()
+            .chain(pages[end..ahead].iter())
             .chain(pages[behind..start].iter().rev())
             .find(|page| !self.cache.contains_key(&page.id))
         {

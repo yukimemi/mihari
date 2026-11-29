@@ -21,6 +21,7 @@ pub(crate) enum Action {
     Top,
     Fullscreen,
     Help,
+    Gallery,
     Escape,
     Quit,
     Unbound,
@@ -87,6 +88,7 @@ impl Action {
         } else {
             match key {
                 Key::Tab => Self::SelectOther,
+                Key::Enter if !modifiers.shift => Self::Gallery,
                 Key::OpenBracket if !modifiers.shift => Self::ShiftSpreadBackward,
                 Key::CloseBracket if !modifiers.shift => Self::ShiftSpreadForward,
                 Key::Escape => Self::Escape,

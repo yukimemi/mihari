@@ -370,6 +370,7 @@ struct CacheEntry {
 struct Cache {
     entries: HashMap<Key, CacheEntry>,
     bytes: usize,
+    visible_entries: usize,
 }
 
 impl Cache {
@@ -378,7 +379,13 @@ impl Cache {
         if let Some(old) = self.entries.insert(key, entry) {
             self.bytes -= old.bytes;
         }
-        while self.bytes > MAX_TEXTURE_BYTES || self.entries.len() > MAX_CACHE_ENTRIES {
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > MAX_TEXTURE_BYTES
+            || self.entries.len() > MAX_CACHE_ENTRIES.max(self.visible_entries)
+        {
             let key = self
                 .entries
                 .iter()
@@ -491,11 +498,16 @@ impl ThumbnailLoader {
         limit: usize,
     ) {
         let max_texture_side = ctx.input(|input| input.max_texture_side);
-        let side = ((limit as f32 * ctx.pixels_per_point()).ceil() as usize)
+        let requested = ((limit as f32 * ctx.pixels_per_point()).ceil() as usize)
             .div_ceil(32)
             .saturating_mul(32)
             .min(max_texture_side)
-            .min(MAX_SIDE) as u32;
+            .min(MAX_SIDE);
+        // Reserve enough space for every visible thumbnail, including square images.
+        // Reduce resolution on unusually dense viewports rather than omit cells or
+        // continuously evict and reload visible textures.
+        let budget_side = (MAX_TEXTURE_BYTES / 4 / visible.len().max(1)).isqrt();
+        let side = requested.min(budget_side.max(1)) as u32;
         if self.side != side {
             self.clear();
             self.side = side;
@@ -511,9 +523,10 @@ impl ThumbnailLoader {
         }
         self.previous_start = Some(visible.start);
 
-        // Keep the visible prefix before overscan under pressure, even if every thumbnail
-        // occupies a full square of the requested size. This also prevents eviction loops.
-        let capacity = MAX_CACHE_ENTRIES.min(MAX_TEXTURE_BYTES / (4 * (side as usize).pow(2)));
+        self.cache.visible_entries = visible.len();
+        let capacity = MAX_CACHE_ENTRIES
+            .max(visible.len())
+            .min(MAX_TEXTURE_BYTES / (4 * (side as usize).pow(2)));
         let now = Instant::now();
         self.frame += 1;
         self.clock += capacity as u64;
@@ -563,6 +576,7 @@ impl ThumbnailLoader {
                 visible,
             });
         }
+        self.cache.trim();
         self.by_id.retain(|_, entry| entry.frame == self.frame);
         self.work
             .schedule
@@ -598,6 +612,8 @@ impl ThumbnailLoader {
             self.report_stats();
         }
         self.by_id.clear();
+        self.cache.visible_entries = 0;
+        self.cache.trim();
         self.previous_start = None;
         self.forward = true;
     }
@@ -1283,6 +1299,53 @@ mod tests {
             timings[timings.len() * 99 / 100],
             files.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn large_viewport_loads_every_visible_thumbnail() -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pages.cbz");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        let count = 322;
+        for index in 0..count {
+            archive.start_file(
+                format!("{index:05}.ppm"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            archive.write_all(b"P6\n1 1\n255\n\x80\x80\x80")?;
+        }
+        drop(archive.finish()?);
+        let album = Album::open(&path, false)?;
+        let ctx = egui::Context::default();
+        let work = Arc::new(Work::default());
+        assert!(
+            work.disk
+                .set(Mutex::new(DiskCache::open(None, 0, 0)))
+                .is_ok()
+        );
+        let mut loader = ThumbnailLoader::with_work(ctx.clone(), Arc::clone(&work))?;
+        let timeout = Instant::now() + Duration::from_secs(10);
+        loop {
+            loader.update_range(&ctx, &album, 0..count, 0..count, 320);
+            assert!(4 * (loader.side as usize).pow(2) * count <= MAX_TEXTURE_BYTES);
+            if album
+                .pages()
+                .iter()
+                .all(|page| matches!(loader.get(page.id), Some(Ok(_))))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < timeout,
+                "not all visible thumbnails loaded"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(loader.cache.bytes <= MAX_TEXTURE_BYTES);
+        assert_eq!(work.counters.decodes.load(Relaxed), count as u64);
         Ok(())
     }
 

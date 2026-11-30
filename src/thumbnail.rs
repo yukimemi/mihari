@@ -489,10 +489,24 @@ impl ThumbnailLoader {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn update_range(
         &mut self,
         ctx: &egui::Context,
         album: &Album,
+        visible: Range<usize>,
+        retained: Range<usize>,
+        limit: usize,
+    ) {
+        self.update_order(ctx, album, None, visible, retained, limit);
+    }
+
+    /// `order` maps display indices to album indices (`None` is the identity).
+    pub(crate) fn update_order(
+        &mut self,
+        ctx: &egui::Context,
+        album: &Album,
+        order: Option<&[usize]>,
         visible: Range<usize>,
         retained: Range<usize>,
         limit: usize,
@@ -535,7 +549,7 @@ impl ThumbnailLoader {
             .take(capacity)
             .enumerate()
         {
-            let page = &album.pages()[index];
+            let page = &album.pages()[order.map_or(index, |order| order[index])];
             let source = album.source(page);
             let entry = self.by_id.entry(page.id).or_insert_with(|| PageKey {
                 key: Arc::new(SourceKey::new(&source, side)),

@@ -40,6 +40,18 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 
 The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Esc` closes the preview first, then returns without changing the viewer selection. `Enter` opens the selected image, and entering the gallery again restores the selection, scroll position and thumbnail size. Gallery shortcuts do not trigger sorting or undo.
 
+Gallery display, search and sort shortcuts:
+
+| Key | Action |
+| --- | --- |
+| `n` | Toggle file names under thumbnails |
+| `r` | Toggle image resolutions under thumbnails (EXIF rotation applied; read from headers in the background, `…` while loading, `?` if unreadable) |
+| `s` | Cycle sort: album order, name ascending, name descending (natural, case-insensitive; ties keep album order) |
+| `/` | Filter by file name (case-insensitive substring, live). `Enter` keeps the filter, `Esc` restores the previous one |
+| `Esc` | Close preview, then clear the filter, then return to the viewer |
+
+Sorting and filtering only change the gallery's display; the album order is untouched. The selected image stays selected while it is shown; if it is filtered out, the nearest following image (then the nearest preceding one) is selected. With no matches, movement, `Enter` and `p` do nothing until the filter changes. The footer shows the shown and total counts, the sort and the filter.
+
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps the selection visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 
 The gallery prioritizes visible thumbnails, then nearby rows. Only a bounded number of background jobs run at once; scrolling or leaving the gallery discards obsolete requests. Thumbnails are cached by source and effective pixel size, including across launches. The disk cache is stored under the platform's user cache directory (`mihari`). Source size and modification time are used to detect changes; edits that preserve both cannot be detected. Reopen an archive if it is replaced while open.

@@ -167,9 +167,7 @@ impl Gallery {
             Up if index >= layout.columns => index - layout.columns,
             Right => index.saturating_add(1),
             Left => index.saturating_sub(1),
-            HalfDown if index / layout.columns + 1 < layout.rows => {
-                index.saturating_add(half)
-            }
+            HalfDown if index / layout.columns + 1 < layout.rows => index.saturating_add(half),
             HalfUp if index >= layout.columns => {
                 index.saturating_sub(half).max(index % layout.columns)
             }
@@ -284,7 +282,16 @@ mod tests {
         ));
         let u = event(Key::U, Modifiers::CTRL, false);
         assert_eq!(GalleryAction::from_event(&u), Some(HalfUp));
-        assert!(crate::input::Action::from_event(&u).is_none());
+        assert!(matches!(
+            crate::input::Action::from_event(&u),
+            Some((
+                crate::input::Action::PageJump {
+                    forward: false,
+                    full: false
+                },
+                false
+            ))
+        ));
         assert_eq!(
             GalleryAction::from_event(&event(Key::Enter, Modifiers::NONE, true)),
             None

@@ -463,7 +463,8 @@ impl Viewer {
     fn update_preview(&mut self, ctx: &Context) {
         let gallery = self.gallery.as_ref().unwrap();
         if gallery.preview {
-            self.loader.update_single(ctx, &self.album, gallery.selected);
+            self.loader
+                .update_single(ctx, &self.album, gallery.selected);
         } else {
             self.loader.update(ctx, &self.album, 0..0, 0);
         }

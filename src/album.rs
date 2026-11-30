@@ -68,12 +68,27 @@ struct Move {
 }
 
 #[derive(Default)]
+pub(crate) struct BatchResult {
+    pub(crate) ids: Vec<usize>,
+    pub(crate) error: Option<io::Error>,
+}
+
+impl BatchResult {
+    fn failed(error: io::Error) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Album {
     pages: Vec<Page>,
     archive: Option<Arc<Archive>>,
     active: usize,
     spread_shifted: bool,
-    history: Vec<Move>,
+    history: Vec<Vec<Move>>,
     jump_back: Vec<usize>,
     jump_forward: Vec<usize>,
 }
@@ -177,6 +192,10 @@ impl Album {
             Some(archive) => archive.path.parent(),
             None => self.pages.get(self.active)?.path.parent(),
         }
+    }
+
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive.is_some()
     }
 
     pub(crate) fn source(&self, page: &Page) -> PageSource {
@@ -369,44 +388,114 @@ impl Album {
     }
 
     pub(crate) fn move_active(&mut self, folder: &Path) -> io::Result<()> {
-        if self.archive.is_some() {
+        let index = self.active;
+        if self.pages.get(index).is_none() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "no active image to move",
+            ));
+        }
+        let folder = self.prepare_destination(folder)?;
+        let moved = self.move_page(index, &folder)?;
+        self.history.push(vec![moved]);
+        self.select(index);
+        Ok(())
+    }
+
+    pub(crate) fn move_selected(&mut self, ids: &HashSet<usize>, folder: &Path) -> BatchResult {
+        let Some(last) = self.pages.iter().rposition(|page| ids.contains(&page.id)) else {
+            return BatchResult::default();
+        };
+        let folder = match self.prepare_destination(folder) {
+            Ok(folder) => folder,
+            Err(error) => return BatchResult::failed(error),
+        };
+        let mut result = BatchResult::default();
+        let mut moves = Vec::new();
+        let mut failures = 0;
+        for index in (0..=last).rev() {
+            if !ids.contains(&self.pages[index].id) {
+                continue;
+            }
+            match self.move_page(index, &folder) {
+                Ok(moved) => {
+                    result.ids.push(moved.page.id);
+                    moves.push(moved);
+                    if index < self.active {
+                        self.active -= 1;
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    result.error.get_or_insert(error);
+                }
+            }
+        }
+        if !moves.is_empty() {
+            self.history.push(moves);
+            self.select(self.active);
+        }
+        result.error = batch_error(result.error, failures);
+        result
+    }
+
+    fn prepare_destination(&self, folder: &Path) -> io::Result<PathBuf> {
+        if self.is_archive() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "ZIP archives are read-only",
             ));
         }
-        let index = self.active;
-        let page = self
-            .pages
-            .get(index)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no active image to move"))?;
         fs::create_dir_all(folder)?;
-        let destination = folder.canonicalize()?.join(page.path.file_name().unwrap());
-        move_file(&page.path, &destination)?;
-        self.jump_back.retain(|&id| id != page.id);
-        self.jump_forward.retain(|&id| id != page.id);
-
-        let page = self.pages.remove(index);
-        self.history.push(Move {
-            page,
-            destination,
-            index,
-        });
-        self.select(index);
-        Ok(())
+        folder.canonicalize()
     }
 
-    pub(crate) fn undo(&mut self) -> io::Result<()> {
-        let moved = self
-            .history
-            .last()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no move to undo"))?;
-        move_file(&moved.destination, &moved.page.path)?;
+    fn move_page(&mut self, index: usize, folder: &Path) -> io::Result<Move> {
+        let page = &self.pages[index];
+        let destination = folder.join(page.path.file_name().unwrap());
+        move_file(&page.path, &destination).map_err(|error| file_error(&page.path, error))?;
+        self.jump_back.retain(|&id| id != page.id);
+        self.jump_forward.retain(|&id| id != page.id);
+        Ok(Move {
+            page: self.pages.remove(index),
+            destination,
+            index,
+        })
+    }
 
-        let moved = self.history.pop().unwrap();
-        self.pages.insert(moved.index, moved.page);
-        self.active = moved.index;
-        Ok(())
+    pub(crate) fn undo_batch(&mut self) -> BatchResult {
+        let Some(mut batch) = self.history.pop() else {
+            return BatchResult::failed(io::Error::new(ErrorKind::NotFound, "no move to undo"));
+        };
+        let mut result = BatchResult::default();
+        let mut pending = Vec::new();
+        let mut first = None;
+        while let Some(moved) = batch.pop() {
+            match move_file(&moved.destination, &moved.page.path) {
+                Ok(()) => {
+                    // Lower original indices that failed to restore are still absent.
+                    let index = moved.index - pending.len();
+                    first.get_or_insert(index);
+                    result.ids.push(moved.page.id);
+                    self.pages.insert(index, moved.page);
+                }
+                Err(error) => {
+                    result
+                        .error
+                        .get_or_insert_with(|| file_error(&moved.page.path, error));
+                    pending.push(moved);
+                }
+            }
+        }
+        result.error = batch_error(result.error, pending.len());
+        if !pending.is_empty() {
+            pending.reverse();
+            self.history.push(pending);
+        }
+        if let Some(index) = first {
+            self.active = index;
+        }
+        result
     }
 }
 
@@ -415,6 +504,23 @@ fn folder_error(path: &Path, error: io::Error) -> io::Error {
         error.kind(),
         format!("scanning {}: {error}", path.display()),
     )
+}
+
+fn file_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+fn batch_error(first: Option<io::Error>, count: usize) -> Option<io::Error> {
+    if count <= 1 {
+        first
+    } else {
+        first.map(|first| {
+            io::Error::new(
+                first.kind(),
+                format!("{count} files failed (first: {first})"),
+            )
+        })
+    }
 }
 
 fn is_image(path: &Path) -> bool {
@@ -562,7 +668,9 @@ mod tests {
         assert_eq!(a.active(), 0);
         assert!(a.traverse_jumps(true, false, false));
         assert_eq!(a.pages()[a.active()].path.file_name().unwrap(), "4.png");
-        a.undo().unwrap();
+        let undone = a.undo_batch();
+        assert_eq!(undone.ids.len(), 1);
+        assert!(undone.error.is_none());
         assert_eq!(a.active(), 2);
         assert!(a.traverse_jumps(false, false, false));
         assert_eq!(a.active(), 0);
@@ -572,5 +680,106 @@ mod tests {
                 .unwrap()
                 .traverse_jumps(false, false, false)
         );
+    }
+
+    #[test]
+    fn move_selection_descending_and_undo_batch_in_original_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            fs::write(dir.path().join(format!("{i}.png")), [i]).unwrap();
+        }
+        let mut a = Album::open(dir.path(), false).unwrap();
+        let original: Vec<_> = a.pages().iter().map(|page| page.id).collect();
+        let sorted = dir.path().join("sorted");
+        fs::create_dir(&sorted).unwrap();
+        fs::write(sorted.join("2.png"), [99]).unwrap();
+        a.select(3);
+
+        let result = a.move_selected(
+            &HashSet::from([original[1], original[2], original[4]]),
+            &sorted,
+        );
+        assert_eq!(result.ids, [original[4], original[1]]);
+        assert_eq!(result.error.unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            a.pages().iter().map(|page| page.id).collect::<Vec<_>>(),
+            [original[0], original[2], original[3], original[5]]
+        );
+        assert_eq!(a.pages()[a.active()].id, original[3]);
+        assert_eq!(fs::read(sorted.join("2.png")).unwrap(), [99]);
+        assert_eq!(fs::read(dir.path().join("2.png")).unwrap(), [2]);
+        assert!(!dir.path().join("1.png").exists());
+        assert!(!dir.path().join("4.png").exists());
+
+        let result = a.undo_batch();
+        assert_eq!(result.ids, [original[1], original[4]]);
+        assert!(result.error.is_none());
+        assert_eq!(
+            a.pages().iter().map(|page| page.id).collect::<Vec<_>>(),
+            original
+        );
+        assert_eq!(a.active(), 1);
+        assert_eq!(fs::read(dir.path().join("1.png")).unwrap(), [1]);
+        assert_eq!(fs::read(dir.path().join("4.png")).unwrap(), [4]);
+        assert_eq!(a.undo_batch().error.unwrap().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn partial_undo_can_retry_without_reordering_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..7 {
+            fs::write(dir.path().join(format!("{i}.png")), [i]).unwrap();
+        }
+        let mut a = Album::open(dir.path(), false).unwrap();
+        let original: Vec<_> = a.pages().iter().map(|page| page.id).collect();
+        let sorted = dir.path().join("sorted");
+        let result = a.move_selected(
+            &HashSet::from([original[0], original[2], original[5]]),
+            &sorted,
+        );
+        assert_eq!(result.ids, [original[5], original[2], original[0]]);
+        assert!(result.error.is_none());
+        fs::write(dir.path().join("0.png"), [99]).unwrap();
+        fs::write(dir.path().join("5.png"), [99]).unwrap();
+
+        let result = a.undo_batch();
+        assert_eq!(result.ids, [original[2]]);
+        assert_eq!(result.error.unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            a.pages().iter().map(|page| page.id).collect::<Vec<_>>(),
+            [
+                original[1],
+                original[2],
+                original[3],
+                original[4],
+                original[6]
+            ]
+        );
+        assert_eq!(a.active(), 1);
+        fs::remove_file(dir.path().join("5.png")).unwrap();
+        let result = a.undo_batch();
+        assert_eq!(result.ids, [original[5]]);
+        assert!(result.error.is_some());
+        assert_eq!(
+            a.pages().iter().map(|page| page.id).collect::<Vec<_>>(),
+            [
+                original[1],
+                original[2],
+                original[3],
+                original[4],
+                original[5],
+                original[6]
+            ]
+        );
+        fs::remove_file(dir.path().join("0.png")).unwrap();
+        let result = a.undo_batch();
+        assert_eq!(result.ids, [original[0]]);
+        assert!(result.error.is_none());
+        assert_eq!(
+            a.pages().iter().map(|page| page.id).collect::<Vec<_>>(),
+            original
+        );
+        assert_eq!(a.active(), 0);
+        assert_eq!(a.undo_batch().error.unwrap().kind(), ErrorKind::NotFound);
     }
 }

@@ -54,6 +54,11 @@ struct NextArchivePrompt {
     shown_at: Option<u64>,
 }
 
+struct MovePrompt {
+    destination: PathBuf,
+    shown_at: Option<u64>,
+}
+
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
@@ -73,6 +78,7 @@ pub(crate) struct Viewer {
     thumbnail_size: usize,
     help: bool,
     next_archive: Option<NextArchivePrompt>,
+    move_prompt: Option<MovePrompt>,
     sort_help: String,
     jump_help: [String; 2],
     notice: Option<String>,
@@ -117,6 +123,7 @@ impl Viewer {
             saved_gallery: None,
             thumbnail_size,
             next_archive: None,
+            move_prompt: None,
             sort_help,
             jump_help,
             notice: None,
@@ -210,6 +217,7 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.saved_gallery = None;
+        self.move_prompt = None;
         self.loader.clear();
         self.thumbs.clear();
         self.dims.clear();
@@ -272,6 +280,112 @@ impl Viewer {
             return;
         }
         ctx.request_repaint();
+    }
+
+    fn show_move_prompt(&mut self, ctx: &Context) {
+        let Some(prompt) = &mut self.move_prompt else {
+            return;
+        };
+        let gallery = self.gallery.as_ref().unwrap();
+        let frame = ctx.cumulative_frame_nr();
+        let ready = *prompt.shown_at.get_or_insert(frame) != frame;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } if !ready || *repeat
+                )
+            });
+        });
+        let modal = egui::Modal::new(egui::Id::new("move_selection")).show(ctx, |ui| {
+            ui.heading("Move selected images?");
+            ui.label(format!(
+                "{} images ({} hidden by filter)",
+                gallery.selected_ids().len(),
+                gallery.hidden_count()
+            ));
+            ui.label(prompt.destination.display().to_string());
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if !ready {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    ui.close();
+                }
+                let confirm = ui.button("Move images");
+                ready && confirm.clicked()
+            })
+            .inner
+        });
+        if modal.should_close() {
+            self.move_prompt = None;
+        } else if modal.inner {
+            let prompt = self.move_prompt.take().unwrap();
+            self.move_selection(&prompt.destination, ctx);
+        } else {
+            return;
+        }
+        ctx.request_repaint();
+    }
+
+    fn gallery_focus(&self) -> Option<(usize, usize)> {
+        let index = self.gallery.as_ref()?.current(self.album.pages().len())?;
+        Some((index, self.album.pages()[index].id))
+    }
+
+    fn refresh_after_move(&mut self, ids: &[usize], focus: Option<(usize, usize)>, ctx: &Context) {
+        if ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            self.loader.invalidate(id);
+        }
+        self.thumbs.clear();
+        self.dims.clear();
+        let pages = self.album.pages();
+        if let Some(gallery) = &mut self.gallery {
+            let index = focus.map_or(self.album.active(), |(index, id)| {
+                pages.iter().position(|page| page.id == id).unwrap_or(index)
+            });
+            gallery.rebase(pages, index.min(pages.len().saturating_sub(1)));
+        }
+        if let Some((_, gallery)) = &mut self.saved_gallery {
+            gallery.rebase(pages, self.album.active());
+        }
+        self.refresh_status(ctx);
+    }
+
+    fn move_selection(&mut self, destination: &Path, ctx: &Context) {
+        let focus = self.gallery_focus();
+        let gallery = self.gallery.as_ref().unwrap();
+        let count = gallery.selected_ids().len();
+        let result = self
+            .album
+            .move_selected(gallery.selected_ids(), destination);
+        self.refresh_after_move(&result.ids, focus, ctx);
+        self.notice = Some(if let Some(error) = result.error {
+            format!("Moved {}/{}: {error}", result.ids.len(), count)
+        } else {
+            format!("Moved {}  ·  u to undo", result.ids.len())
+        });
+    }
+
+    fn undo_move(&mut self, ctx: &Context) {
+        self.stop_slideshow(ctx);
+        let focus = self.gallery_focus();
+        let result = self.album.undo_batch();
+        self.refresh_after_move(&result.ids, focus, ctx);
+        self.notice = Some(if let Some(error) = result.error {
+            format!("Undo restored {}: {error}", result.ids.len())
+        } else {
+            format!("Restored {}", result.ids.len())
+        });
     }
 
     fn key(&mut self, action: Action, repeat: bool, ctx: &Context, frame: &eframe::Frame) -> bool {
@@ -378,24 +492,14 @@ impl Viewer {
                     let id = page.id;
                     match self.album.move_active(&self.config.move_keys[&key]) {
                         Ok(()) => {
-                            self.loader.invalidate(id);
+                            self.refresh_after_move(&[id], None, ctx);
                             self.notice = Some("Moved  ·  u to undo".to_owned());
                         }
                         Err(error) => self.notice = Some(format!("Move failed: {error}")),
                     }
                 }
             }
-            Action::Undo => {
-                self.stop_slideshow(ctx);
-                match self.album.undo() {
-                    Ok(()) => {
-                        self.loader
-                            .invalidate(self.album.pages()[self.album.active()].id);
-                        self.notice = Some("Move undone".to_owned());
-                    }
-                    Err(error) => self.notice = Some(format!("Undo: {error}")),
-                }
-            }
+            Action::Undo => self.undo_move(ctx),
             Action::Slideshow if self.slideshow.is_some() => self.stop_slideshow(ctx),
             Action::Slideshow if !visible.is_empty() => {
                 self.slideshow = Some(Slideshow {
@@ -427,9 +531,9 @@ impl Viewer {
         let (mut gallery, target) = if let Some((id, mut gallery)) = self.saved_gallery.take() {
             match self.album.pages().iter().position(|page| page.id == id) {
                 Some(selected) if selected != active => {
-                    let mut fresh = Gallery::new(active, gallery.size);
-                    fresh.view = std::mem::take(&mut gallery.view);
-                    (fresh, active)
+                    gallery.restore(active);
+                    gallery.reset_viewport();
+                    (gallery, active)
                 }
                 selected => {
                     let selected = selected.unwrap_or(active);
@@ -477,6 +581,36 @@ impl Viewer {
                 gallery.refresh(pages);
                 return;
             }
+            GalleryAction::Back if !gallery.selected_ids().is_empty() => {
+                gallery.clear_selection();
+                return;
+            }
+            GalleryAction::ToggleSelection
+            | GalleryAction::RangeSelection
+            | GalleryAction::SelectAll
+            | GalleryAction::ClearSelection => {
+                gallery.selection(action, pages);
+                return;
+            }
+            GalleryAction::Move(key) => {
+                if !gallery.selected_ids().is_empty()
+                    && let Some(destination) = self.config.move_keys.get(&key)
+                {
+                    if self.album.is_archive() {
+                        self.notice = Some("ZIP archives are read-only".to_owned());
+                    } else {
+                        self.move_prompt = Some(MovePrompt {
+                            destination: destination.clone(),
+                            shown_at: None,
+                        });
+                    }
+                }
+                return;
+            }
+            GalleryAction::Undo => {
+                self.undo_move(ctx);
+                return;
+            }
             GalleryAction::Open if gallery.current(total).is_none() => return,
             GalleryAction::Open | GalleryAction::Back => {
                 let mut gallery = self.gallery.take().unwrap();
@@ -485,7 +619,7 @@ impl Viewer {
                 {
                     let id = pages[index].id;
                     self.album.select(index);
-                    gallery.restore(gallery.selected);
+                    gallery.restore(gallery.focused);
                     self.saved_gallery = Some((id, gallery));
                 }
                 self.g_pending = false;
@@ -570,7 +704,7 @@ impl Viewer {
         let len = gallery.view.len(total);
         let layout = Layout::with_label(canvas.width(), canvas.height(), gallery.size, len, label);
         gallery.sync(&layout);
-        if !self.help && !gallery.preview {
+        if !self.help && !gallery.preview && self.move_prompt.is_none() {
             gallery.scroll_by(-ui.input(|input| input.smooth_scroll_delta.y), &layout);
         }
         let visible = layout.visible(gallery.top);
@@ -626,7 +760,19 @@ impl Viewer {
                 cell.shrink(3_f32.min(layout.cell / 4.)),
                 self.thumbs.get(page.id),
             );
-            if index == gallery.selected {
+            if gallery.selected_ids().contains(&page.id) {
+                painter.rect_filled(cell, 3., Color32::from_rgba_unmultiplied(40, 160, 90, 55));
+                let badge = cell.left_top() + vec2(13., 13.);
+                painter.circle_filled(badge, 10., Color32::from_rgb(30, 130, 75));
+                painter.text(
+                    badge,
+                    Align2::CENTER_CENTER,
+                    "✓",
+                    FontId::proportional(16.),
+                    Color32::WHITE,
+                );
+            }
+            if index == gallery.focused {
                 painter.rect_stroke(
                     cell,
                     3.,
@@ -671,7 +817,7 @@ impl Viewer {
                 .get(page.id)
                 .or_else(|| self.thumbs.get(page.id).filter(|result| result.is_ok()));
             Self::paint_page(&painter, bounds, image);
-            let mut text = format!("{}  ·  {} / {}", file_name(page), gallery.selected + 1, len);
+            let mut text = format!("{}  ·  {} / {}", file_name(page), gallery.focused + 1, len);
             if self.show_resolution {
                 text.push_str("  ·  ");
                 text.push_str(&resolution_text(&self.dims, page.id));
@@ -716,12 +862,18 @@ impl Viewer {
             }
         } else {
             let mut status = format!(
-                "Gallery  ·  {} / {}",
-                if len == 0 { 0 } else { gallery.selected + 1 },
+                "Selected: {} ({} hidden)  ·  Gallery  ·  {} / {}",
+                gallery.selected_ids().len(),
+                gallery.hidden_count(),
+                if len == 0 { 0 } else { gallery.focused + 1 },
                 len,
             );
             if len != total {
                 status.push_str(&format!(" of {total}"));
+            }
+            if let Some(notice) = &self.notice {
+                status.push_str("  ·  ");
+                status.push_str(notice);
             }
             status.push_str(&format!(
                 "  ·  {} px  ·  sort: {}",
@@ -731,11 +883,11 @@ impl Viewer {
             if !gallery.view.query.is_empty() {
                 status.push_str(&format!("  ·  filter: \"{}\"", gallery.view.query.trim()));
             }
-            status.push_str("  ·  / search / n name / r size / s sort / Enter open / ? help");
+            status.push_str("  ·  Space select / Enter open / ? help");
             painter.text(
                 pos2(footer.left() + 9., footer.center().y),
                 Align2::LEFT_CENTER,
-                self.notice.as_deref().unwrap_or(&status),
+                status,
                 FontId::proportional(13.),
                 TEXT,
             );
@@ -837,10 +989,15 @@ impl Viewer {
         let gallery_lines = [
             "j / k  down / up    l / m  right / left    gg / G  first / last",
             "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
-            "p  toggle preview    Enter  open selected",
+            "p  toggle preview    Enter  open focused",
             "n  file names    r  resolutions    s  sort (album / name ↑ / name ↓)",
             "/  filter by file name (Enter keep, Esc cancel)",
-            "Esc  close preview, then clear filter, then return",
+            "Space  toggle    Shift+Space  add range",
+            "Ctrl+A  select shown    Ctrl+Shift+A  clear all",
+            "Selections survive sort, filter and viewer round trips",
+            "Alt+move key  move all selected (including hidden), confirm first",
+            "u  undo last move batch    Archives are read-only",
+            "Esc  close preview, clear filter, clear selection, return",
             "Mouse wheel  scroll (gallery only)",
             "? / F1 / Esc  close help",
         ];
@@ -879,7 +1036,7 @@ impl Viewer {
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let mut changed = false;
-        if self.next_archive.is_none() {
+        if self.next_archive.is_none() && self.move_prompt.is_none() {
             let events = ctx.input(|input| input.events.clone());
             for event in &events {
                 // Let TextEdit process this frame's input before committing or cancelling.
@@ -892,7 +1049,7 @@ impl eframe::App for Viewer {
                 } else if let Some((action, repeat)) = Action::from_event(event) {
                     changed |= self.key(action, repeat, ctx, frame);
                 }
-                if self.next_archive.is_some() {
+                if self.next_archive.is_some() || self.move_prompt.is_some() {
                     break;
                 }
             }
@@ -912,6 +1069,7 @@ impl eframe::App for Viewer {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_next_archive_prompt(ui.ctx());
+        self.show_move_prompt(ui.ctx());
         let rect = ui.max_rect();
         let bottom = (rect.bottom() - 26.).max(rect.top());
         let canvas = Rect::from_min_max(rect.min, pos2(rect.right(), bottom));
@@ -1021,7 +1179,7 @@ mod tests {
         viewer.gallery_key(GalleryAction::Help, &ctx);
         assert!(viewer.help);
         viewer.gallery_key(GalleryAction::Down, &ctx);
-        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 2);
+        assert_eq!(viewer.gallery.as_ref().unwrap().focused, 2);
         viewer.gallery_key(GalleryAction::Back, &ctx);
         assert!(!viewer.help);
         assert!(viewer.gallery.is_some());
@@ -1061,10 +1219,7 @@ mod tests {
         viewer.enter_gallery(&ctx);
         let gallery = viewer.gallery.as_mut().unwrap();
         gallery.sync(&layout);
-        assert_eq!(
-            (gallery.selected, gallery.top, gallery.size),
-            (12, top, 224)
-        );
+        assert_eq!((gallery.focused, gallery.top, gallery.size), (12, top, 224));
         assert!(!gallery.preview);
         viewer.gallery_key(GalleryAction::Open, &ctx);
         let sorted = tempfile::tempdir()?;
@@ -1074,7 +1229,7 @@ mod tests {
         let gallery = viewer.gallery.as_mut().unwrap();
         let layout = Layout::new(456., 448., 224, 19);
         gallery.sync(&layout);
-        assert_eq!(gallery.selected, 5);
+        assert_eq!(gallery.focused, 5);
         assert!(layout.visible(gallery.top).contains(&5));
 
         viewer.gallery_key(GalleryAction::Open, &ctx);
@@ -1082,7 +1237,7 @@ mod tests {
         viewer.enter_gallery(&ctx);
         let gallery = viewer.gallery.as_mut().unwrap();
         gallery.sync(&layout);
-        assert_eq!((gallery.selected, gallery.top, gallery.size), (0, 0, 224));
+        assert_eq!((gallery.focused, gallery.top, gallery.size), (0, 0, 224));
         assert!(!gallery.preview);
         Ok(())
     }
@@ -1147,12 +1302,12 @@ mod tests {
         viewer.gallery_key(GalleryAction::CycleSort, &ctx);
         viewer.gallery_key(GalleryAction::CycleSort, &ctx);
         // Name descending: x10, 3, 2, 1. The selection stays on 1.png.
-        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 3);
+        assert_eq!(viewer.gallery.as_ref().unwrap().focused, 3);
         viewer.gallery_key(GalleryAction::Left, &ctx);
         viewer.gallery_key(GalleryAction::Open, &ctx);
         assert_eq!(viewer.album.active(), 1);
         viewer.enter_gallery(&ctx);
-        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 2);
+        assert_eq!(viewer.gallery.as_ref().unwrap().focused, 2);
 
         viewer.gallery_key(GalleryAction::Search, &ctx);
         viewer.gallery.as_mut().unwrap().view.query = "nothing".to_owned();
@@ -1169,6 +1324,61 @@ mod tests {
         let gallery = viewer.gallery.as_ref().unwrap();
         assert!(gallery.view.query.is_empty());
         assert_eq!(gallery.current(4), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_selection_round_trip_and_batch_confirmation() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert!(viewer.move_prompt.is_none());
+        viewer.gallery_key(GalleryAction::ToggleSelection, &ctx);
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        viewer.album.select(2);
+        viewer.enter_gallery(&ctx);
+        let gallery = viewer.gallery.as_ref().unwrap();
+        assert_eq!(gallery.current(3), Some(2));
+        assert!(gallery.selected_ids().contains(&viewer.album.pages()[0].id));
+        viewer.gallery_key(GalleryAction::ToggleSelection, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert!(viewer.move_prompt.is_some());
+        assert_eq!(viewer.album.pages().len(), 3);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            viewer.show_move_prompt(ui.ctx());
+        });
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| viewer.show_move_prompt(ui.ctx()));
+        assert!(viewer.move_prompt.is_none());
+        assert_eq!(viewer.album.pages().len(), 3);
+        assert_eq!(viewer.gallery.as_ref().unwrap().selected_ids().len(), 2);
+        viewer.move_selection(sorted.path(), &ctx);
+        assert_eq!(viewer.album.pages().len(), 1);
+        assert!(viewer.gallery.as_ref().unwrap().selected_ids().is_empty());
+        assert!(sorted.path().join("1.png").exists());
+        assert!(sorted.path().join("3.png").exists());
+        viewer.gallery_key(GalleryAction::Undo, &ctx);
+        assert_eq!(viewer.album.pages().len(), 3);
+        for name in ["1.png", "2.png", "3.png"] {
+            assert!(folder.path().join(name).exists());
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 use eframe::egui::{Event, Key};
 
@@ -28,6 +28,12 @@ pub(crate) enum GalleryAction {
     ToggleResolution,
     CycleSort,
     Search,
+    ToggleSelection,
+    RangeSelection,
+    SelectAll,
+    ClearSelection,
+    Move(char),
+    Undo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,13 +74,33 @@ impl GalleryAction {
         else {
             return None;
         };
-        if modifiers.alt || modifiers.mac_cmd {
+        if modifiers.mac_cmd {
             return None;
+        }
+        if modifiers.alt {
+            if modifiers.ctrl || *repeat {
+                return None;
+            }
+            return match key.name().as_bytes() {
+                [letter] if letter.is_ascii_alphabetic() => {
+                    Some(Self::Move(char::from(if modifiers.shift {
+                        letter.to_ascii_uppercase()
+                    } else {
+                        letter.to_ascii_lowercase()
+                    })))
+                }
+                [digit] if digit.is_ascii_digit() && !modifiers.shift => {
+                    Some(Self::Move(char::from(*digit)))
+                }
+                _ => None,
+            };
         }
         if modifiers.ctrl {
             return match (*key, modifiers.shift) {
                 (Key::D, false) => Some(Self::HalfDown),
                 (Key::U, false) => Some(Self::HalfUp),
+                (Key::A, false) if !repeat => Some(Self::SelectAll),
+                (Key::A, true) if !repeat => Some(Self::ClearSelection),
                 _ => None,
             };
         }
@@ -92,6 +118,9 @@ impl GalleryAction {
             (Key::R, false) if !repeat => Self::ToggleResolution,
             (Key::S, false) if !repeat => Self::CycleSort,
             (Key::Slash, false) if !repeat => Self::Search,
+            (Key::Space, false) if !repeat => Self::ToggleSelection,
+            (Key::Space, true) if !repeat => Self::RangeSelection,
+            (Key::U, false) if !repeat => Self::Undo,
             (Key::Enter, false) if !repeat => Self::Open,
             (Key::Escape, false) if !repeat => Self::Back,
             (Key::F1 | Key::Questionmark, _) | (Key::Slash, true) if !repeat => Self::Help,
@@ -153,12 +182,15 @@ impl Layout {
 }
 
 pub(crate) struct Gallery {
-    pub(crate) selected: usize,
+    pub(crate) focused: usize,
     pub(crate) top: usize,
     pub(crate) size: usize,
     pub(crate) preview: bool,
     pub(crate) view: View,
-    anchor: Option<usize>,
+    focus_anchor: Option<usize>,
+    selected_ids: HashSet<usize>,
+    selection_anchor: Option<usize>,
+    hidden_count: usize,
     search_backup: Option<String>,
     pending: bool,
     last_layout: Option<Layout>,
@@ -167,14 +199,17 @@ pub(crate) struct Gallery {
 }
 
 impl Gallery {
-    pub(crate) fn new(selected: usize, size: usize) -> Self {
+    pub(crate) fn new(focused: usize, size: usize) -> Self {
         Self {
-            selected,
+            focused,
             top: 0,
             size,
             preview: false,
             view: View::default(),
-            anchor: None,
+            focus_anchor: None,
+            selected_ids: HashSet::new(),
+            selection_anchor: None,
+            hidden_count: 0,
             search_backup: None,
             pending: false,
             last_layout: None,
@@ -183,45 +218,64 @@ impl Gallery {
         }
     }
 
-    pub(crate) fn restore(&mut self, selected: usize) {
-        self.reveal_pending |= self.selected != selected;
-        self.selected = selected;
+    pub(crate) fn restore(&mut self, focused: usize) {
+        self.reveal_pending |= self.focused != focused;
+        self.focused = focused;
         self.preview = false;
         self.pending = false;
         self.wheel_delta = 0.;
     }
 
-    /// Album index of the selected cell, if the view is not empty.
-    pub(crate) fn current(&self, total: usize) -> Option<usize> {
-        self.view.album_index(self.selected, total)
+    pub(crate) fn reset_viewport(&mut self) {
+        self.top = 0;
+        self.last_layout = None;
+        self.reveal_pending = true;
+        self.wheel_delta = 0.;
     }
 
-    /// Rebuilds the display order after the filter or sort changed, keeping the selected
-    /// page selected when it is still shown. Otherwise the nearest later page (in the previous
-    /// display order) is selected, then the nearest earlier one, then the first.
+    /// Album index of the focused cell, if the view is not empty.
+    pub(crate) fn current(&self, total: usize) -> Option<usize> {
+        self.view.album_index(self.focused, total)
+    }
+
+    /// Rebuilds the display order after the filter or sort changed, retaining focus
+    /// on the same page when it is still shown. Otherwise the nearest later page (in the
+    /// previous display order) is focused, then the nearest earlier one, then the first.
     pub(crate) fn refresh(&mut self, pages: &[Page]) {
         let total = pages.len();
-        let anchor = self.current(total).or(self.anchor);
+        let anchor = self.current(total).or(self.focus_anchor);
         let old = self.view.rebuild(pages);
-        self.reselect(anchor, old.as_deref(), self.selected, total);
+        self.refocus(anchor, old.as_deref(), self.focused, total);
+        self.update_hidden_count(pages);
     }
 
-    /// Rebuilds the display order for a (possibly changed) album, selecting `anchor`
-    /// (an album index) when shown.
+    /// Rebuilds the display order for a (possibly changed) album, focusing `anchor`
+    /// (an album index) when shown, and discarding selections of removed pages.
     pub(crate) fn rebase(&mut self, pages: &[Page], anchor: usize) {
-        let (selected, pending) = (self.selected, self.reveal_pending);
+        let (focused, pending) = (self.focused, self.reveal_pending);
         self.view.invalidate();
         self.view.rebuild(pages);
-        self.reselect(Some(anchor), None, anchor, pages.len());
-        // Keep a scrolled-away viewport when the same cell is still selected.
-        self.reveal_pending = pending || self.selected != selected;
+        self.refocus(Some(anchor), None, anchor, pages.len());
+        if !self.selected_ids.is_empty() || self.selection_anchor.is_some() {
+            let live_ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
+            self.selected_ids.retain(|id| live_ids.contains(id));
+            if self
+                .selection_anchor
+                .is_some_and(|id| !live_ids.contains(&id))
+            {
+                self.selection_anchor = None;
+            }
+        }
+        self.update_hidden_count(pages);
+        // Keep a scrolled-away viewport when the same cell is still focused.
+        self.reveal_pending = pending || self.focused != focused;
     }
 
-    fn reselect(
+    fn refocus(
         &mut self,
         anchor: Option<usize>,
         old: Option<&[usize]>,
-        old_selected: usize,
+        old_focused: usize,
         total: usize,
     ) {
         let mut position = vec![usize::MAX; total];
@@ -233,17 +287,90 @@ impl Gallery {
         let lookup = |index: usize| position.get(index).copied().filter(|&at| at != usize::MAX);
         let old_len = old.map_or(total, <[usize]>::len);
         let old_at = |display: usize| old.map_or(display, |order| order[display]);
-        let old_selected = old_selected.min(old_len);
-        self.selected = anchor
+        let old_focused = old_focused.min(old_len);
+        self.focused = anchor
             .and_then(lookup)
-            .or_else(|| (old_selected..old_len).find_map(|d| lookup(old_at(d))))
-            .or_else(|| (0..old_selected).rev().find_map(|d| lookup(old_at(d))))
+            .or_else(|| (old_focused..old_len).find_map(|d| lookup(old_at(d))))
+            .or_else(|| (0..old_focused).rev().find_map(|d| lookup(old_at(d))))
             .unwrap_or(0);
-        self.anchor = self.view.album_index(self.selected, total).or(anchor);
+        self.focus_anchor = self.view.album_index(self.focused, total).or(anchor);
         if self.view.len(total) == 0 {
             self.preview = false;
         }
         self.reveal_pending = true;
+    }
+
+    pub(crate) fn selected_ids(&self) -> &HashSet<usize> {
+        &self.selected_ids
+    }
+
+    pub(crate) fn hidden_count(&self) -> usize {
+        self.hidden_count
+    }
+
+    fn update_hidden_count(&mut self, pages: &[Page]) {
+        let total = pages.len();
+        self.hidden_count = if self.selected_ids.is_empty() || self.view.len(total) == total {
+            0
+        } else {
+            let visible = (0..self.view.len(total))
+                .filter_map(|display| self.view.album_index(display, total))
+                .filter(|&index| self.selected_ids.contains(&pages[index].id))
+                .count();
+            self.selected_ids.len() - visible
+        };
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+        self.selection_anchor = None;
+        self.hidden_count = 0;
+        self.pending = false;
+    }
+
+    pub(crate) fn selection(&mut self, action: GalleryAction, pages: &[Page]) {
+        self.pending = false;
+        let total = pages.len();
+        match action {
+            GalleryAction::ToggleSelection => {
+                if let Some(index) = self.current(total) {
+                    let id = pages[index].id;
+                    if !self.selected_ids.remove(&id) {
+                        self.selected_ids.insert(id);
+                    }
+                    self.selection_anchor = Some(id);
+                }
+            }
+            GalleryAction::RangeSelection => {
+                if let Some(index) = self.current(total) {
+                    let anchor = self.selection_anchor.and_then(|id| {
+                        (0..self.view.len(total)).find(|&display| {
+                            self.view
+                                .album_index(display, total)
+                                .is_some_and(|index| pages[index].id == id)
+                        })
+                    });
+                    let anchor = anchor.unwrap_or_else(|| {
+                        self.selection_anchor = Some(pages[index].id);
+                        self.focused
+                    });
+                    let range = anchor.min(self.focused)..=anchor.max(self.focused);
+                    self.selected_ids.extend(range.filter_map(|display| {
+                        self.view
+                            .album_index(display, total)
+                            .map(|index| pages[index].id)
+                    }));
+                }
+            }
+            GalleryAction::SelectAll => self.selected_ids.extend(
+                (0..self.view.len(total))
+                    .filter_map(|display| self.view.album_index(display, total))
+                    .map(|index| pages[index].id),
+            ),
+            GalleryAction::ClearSelection => self.clear_selection(),
+            _ => {}
+        }
+        // Only visible IDs are affected by these actions, except clear resets the count.
     }
 
     pub(crate) fn is_searching(&self) -> bool {
@@ -267,8 +394,8 @@ impl Gallery {
     }
 
     pub(crate) fn reveal(&mut self, layout: &Layout) {
-        self.selected = self.selected.min(layout.len.saturating_sub(1));
-        let row = self.selected / layout.columns;
+        self.focused = self.focused.min(layout.len.saturating_sub(1));
+        let row = self.focused / layout.columns;
         self.top = self
             .top
             .min(row)
@@ -299,8 +426,8 @@ impl Gallery {
         use GalleryAction::*;
         let pending = std::mem::take(&mut self.pending);
         let half = (layout.full_rows / 2).max(1) * layout.columns;
-        let index = self.selected;
-        self.selected = match action {
+        let index = self.focused;
+        self.focused = match action {
             Down if index / layout.columns + 1 < layout.rows => {
                 index.saturating_add(layout.columns)
             }
@@ -369,7 +496,7 @@ mod tests {
             (FirstPrefix, 0),
         ] {
             gallery.apply(action, &layout);
-            assert_eq!(gallery.selected, expected);
+            assert_eq!(gallery.focused, expected);
         }
     }
 
@@ -381,7 +508,7 @@ mod tests {
         gallery.scroll_by(layout.pitch * 4., &layout);
         gallery.sync(&layout);
         assert_eq!(gallery.top, 4);
-        assert_eq!(gallery.selected, 1);
+        assert_eq!(gallery.focused, 1);
         gallery.apply(Down, &layout);
         gallery.sync(&layout);
         assert!(layout.visible(gallery.top).contains(&4));
@@ -393,7 +520,7 @@ mod tests {
         for (width, height) in [(960., 654.), (320., 214.), (1., 1.), (1920., 1080.)] {
             let layout = Layout::new(width, height, gallery.size, 10_000);
             gallery.reveal(&layout);
-            assert_eq!(gallery.selected, 9999);
+            assert_eq!(gallery.focused, 9999);
             assert!(layout.visible(gallery.top).contains(&9999));
             assert!(
                 layout.overscan(gallery.top).len() <= (layout.visible_rows + 4) * layout.columns
@@ -404,7 +531,7 @@ mod tests {
         let empty = Layout::new(1., 1., 320, 0);
         gallery.apply(Last, &empty);
         gallery.reveal(&empty);
-        assert_eq!(gallery.selected, 0);
+        assert_eq!(gallery.focused, 0);
         assert!(empty.overscan(gallery.top).is_empty());
     }
 
@@ -478,16 +605,196 @@ mod tests {
     }
 
     #[test]
-    fn selection_follows_page_identity_across_sort_and_filter() {
+    fn selection_keys_do_not_repeat_or_conflict_with_navigation() {
+        use eframe::egui::Modifiers;
+        let alt_shift = Modifiers {
+            shift: true,
+            ..Modifiers::ALT
+        };
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ..Modifiers::CTRL
+        };
+        for (key, modifiers, action) in [
+            (Key::Space, Modifiers::NONE, ToggleSelection),
+            (Key::Space, Modifiers::SHIFT, RangeSelection),
+            (Key::A, Modifiers::CTRL, SelectAll),
+            (Key::A, ctrl_shift, ClearSelection),
+            (Key::U, Modifiers::NONE, Undo),
+            (Key::M, Modifiers::ALT, Move('m')),
+            (Key::J, alt_shift, Move('J')),
+            (Key::Num1, Modifiers::ALT, Move('1')),
+        ] {
+            let event = |repeat| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            };
+            assert_eq!(GalleryAction::from_event(&event(false)), Some(action));
+            assert_eq!(GalleryAction::from_event(&event(true)), None);
+        }
+        for (key, modifiers) in [
+            (Key::Num1, alt_shift),
+            (Key::Enter, Modifiers::ALT),
+            (
+                Key::M,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::ALT
+                },
+            ),
+        ] {
+            assert_eq!(
+                GalleryAction::from_event(&Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn range_selection_uses_current_display_order_and_identity_anchor() {
+        use crate::gallery_view::SortMode;
+        let pages = crate::gallery_view::tests::pages(&["b.png", "d.png", "a.png", "c.png"]);
+        let layout = Layout::new(504., 336., 160, 4);
+        let mut gallery = Gallery::new(0, 160);
+        gallery.selection(ToggleSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0]));
+        gallery.view.sort = SortMode::NameAsc;
+        gallery.refresh(&pages);
+        assert_eq!(gallery.focused, 1);
+        gallery.apply(Right, &layout);
+        gallery.apply(Right, &layout);
+        assert_eq!(gallery.current(4), Some(1));
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0]));
+        gallery.selection(RangeSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 3]));
+        gallery.view.sort = SortMode::NameDesc;
+        gallery.refresh(&pages);
+        gallery.apply(Last, &layout);
+        gallery.selection(RangeSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 2, 3]));
+        gallery.selection(ToggleSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 3]));
+        assert_eq!(gallery.current(4), Some(2));
+    }
+
+    #[test]
+    fn filtered_selection_retains_hidden_ids_and_clear_includes_them() {
+        let pages =
+            crate::gallery_view::tests::pages(&["cat.png", "dog.png", "bobcat.png", "bird.png"]);
+        let mut gallery = Gallery::new(1, 160);
+        gallery.selection(ToggleSelection, &pages);
+        gallery.view.query = "cat".to_owned();
+        gallery.refresh(&pages);
+        assert_eq!(gallery.hidden_count(), 1);
+        assert_eq!(gallery.current(4), Some(2));
+        // The anchor is filtered out. Start a range at the focused page instead.
+        gallery.selection(RangeSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([1, 2]));
+        gallery.focused = 0;
+        gallery.selection(RangeSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 2]));
+        gallery.selection(ToggleSelection, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([1, 2]));
+        gallery.selection(SelectAll, &pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 2]));
+        assert_eq!(gallery.hidden_count(), 1);
+        gallery.view.query = "missing".to_owned();
+        gallery.refresh(&pages);
+        for action in [ToggleSelection, RangeSelection, SelectAll] {
+            gallery.selection(action, &pages);
+            assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 2]));
+            assert_eq!(gallery.hidden_count(), 3);
+        }
+        gallery.selection(ClearSelection, &pages);
+        assert!(gallery.selected_ids().is_empty());
+        assert_eq!(gallery.hidden_count(), 0);
+    }
+
+    #[test]
+    fn restore_and_rebase_keep_surviving_ids_but_not_removed_pages() {
+        let mut pages = crate::gallery_view::tests::pages(&["a.png", "b.png", "c.png"]);
+        let mut gallery = Gallery::new(1, 160);
+        gallery.selection(SelectAll, &pages);
+        gallery.selection(ToggleSelection, &pages);
+        gallery.selection(ToggleSelection, &pages);
+        gallery.top = 3;
+        gallery.restore(2);
+        assert_eq!(gallery.focused, 2);
+        assert_eq!(gallery.top, 3);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 1, 2]));
+        gallery.reset_viewport();
+        assert_eq!(gallery.top, 0);
+        gallery.view.query = "c".to_owned();
+        gallery.refresh(&pages);
+        assert_eq!(gallery.hidden_count(), 2);
+        let removed_b = pages.remove(1);
+        gallery.rebase(&pages, 1);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0, 2]));
+        assert_eq!(gallery.hidden_count(), 1);
+        assert!(gallery.selection_anchor.is_none());
+        let removed_c = pages.remove(1);
+        gallery.rebase(&pages, 0);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0]));
+        assert_eq!(gallery.hidden_count(), 1);
+        pages.push(removed_b);
+        pages.push(removed_c);
+        gallery.view.query.clear();
+        gallery.rebase(&pages, 2);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([0]));
+        assert_eq!(gallery.hidden_count(), 0);
+        assert_eq!(gallery.current(3), Some(2));
+    }
+
+    #[test]
+    fn selection_on_ten_thousand_pages_preserves_bounded_per_cell_work() {
+        let pages: Vec<_> = (0..10_000)
+            .map(|id| Page {
+                id: 10_000 + id,
+                path: if id < 5000 { "cat.png" } else { "dog.png" }.into(),
+            })
+            .collect();
+        let mut gallery = Gallery::new(0, 160);
+        gallery.selection(ToggleSelection, &pages);
+        gallery.focused = 9999;
+        gallery.selection(RangeSelection, &pages);
+        assert_eq!(gallery.selected_ids().len(), 10_000);
+        gallery.view.query = "cat".to_owned();
+        gallery.refresh(&pages);
+        assert_eq!(gallery.hidden_count(), 5000);
+        for display in 0..5000 {
+            gallery.focused = display;
+            gallery.selection(ToggleSelection, &pages);
+            assert_eq!(gallery.hidden_count(), 5000);
+        }
+        assert_eq!(gallery.selected_ids().len(), 5000);
+        gallery.selection(SelectAll, &pages);
+        assert_eq!(gallery.selected_ids().len(), 10_000);
+        assert_eq!(gallery.hidden_count(), 5000);
+        gallery.clear_selection();
+        assert!(gallery.selected_ids().is_empty());
+        assert_eq!(gallery.hidden_count(), 0);
+    }
+
+    #[test]
+    fn focus_follows_page_identity_across_sort_and_filter() {
         let pages = crate::gallery_view::tests::pages(&["b.png", "c.png", "a.png", "d.png"]);
         let mut gallery = Gallery::new(1, 160);
         gallery.view.sort = crate::gallery_view::SortMode::NameAsc;
         gallery.refresh(&pages);
         // c.png (album index 1) is third in name order.
-        assert_eq!((gallery.selected, gallery.current(4)), (2, Some(1)));
+        assert_eq!((gallery.focused, gallery.current(4)), (2, Some(1)));
         gallery.view.query = "c".to_owned();
         gallery.refresh(&pages);
-        assert_eq!((gallery.selected, gallery.current(4)), (0, Some(1)));
+        assert_eq!((gallery.focused, gallery.current(4)), (0, Some(1)));
         // Filtered out: the nearest later page in the previous order wins.
         gallery.view.query = "a".to_owned();
         gallery.refresh(&pages);

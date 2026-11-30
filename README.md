@@ -38,7 +38,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
 
-The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. `Enter` opens the selected image; `Esc` returns without changing the viewer selection. Gallery shortcuts do not trigger sorting or undo.
+The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Esc` closes the preview first, then returns without changing the viewer selection. `Enter` opens the selected image, and entering the gallery again restores the selection, scroll position and thumbnail size. Gallery shortcuts do not trigger sorting or undo.
 
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps the selection visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 

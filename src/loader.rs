@@ -97,6 +97,12 @@ impl Loader {
         self.update_range(ctx, album, start..end, behind..ahead, MAX_TEXTURE_SIDE);
     }
 
+    pub(crate) fn update_single(&mut self, ctx: &egui::Context, album: &Album, index: usize) {
+        let start = index.min(album.pages().len());
+        let end = start.saturating_add(1).min(album.pages().len());
+        self.update_range(ctx, album, start..end, start..end, MAX_TEXTURE_SIDE);
+    }
+
     pub(crate) fn update_range(
         &mut self,
         ctx: &egui::Context,

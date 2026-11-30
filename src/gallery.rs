@@ -18,6 +18,7 @@ pub(crate) enum GalleryAction {
     HalfUp,
     Larger,
     Smaller,
+    Preview,
     Open,
     Back,
     Help,
@@ -54,6 +55,7 @@ impl GalleryAction {
             (Key::G, true) => Self::Last,
             (Key::Plus, _) | (Key::Equals, true) => Self::Larger,
             (Key::Minus, false) => Self::Smaller,
+            (Key::P, false) if !repeat => Self::Preview,
             (Key::Enter, false) if !repeat => Self::Open,
             (Key::Escape, false) if !repeat => Self::Back,
             (Key::F1 | Key::Questionmark, _) | (Key::Slash, true) if !repeat => Self::Help,
@@ -107,6 +109,7 @@ pub(crate) struct Gallery {
     pub(crate) selected: usize,
     pub(crate) top: usize,
     pub(crate) size: usize,
+    pub(crate) preview: bool,
     pending: bool,
     last_layout: Option<Layout>,
     reveal_pending: bool,
@@ -119,11 +122,20 @@ impl Gallery {
             selected,
             top: 0,
             size,
+            preview: false,
             pending: false,
             last_layout: None,
             reveal_pending: true,
             wheel_delta: 0.,
         }
+    }
+
+    pub(crate) fn restore(&mut self, selected: usize) {
+        self.reveal_pending |= self.selected != selected;
+        self.selected = selected;
+        self.preview = false;
+        self.pending = false;
+        self.wheel_delta = 0.;
     }
 
     pub(crate) fn reveal(&mut self, layout: &Layout) {
@@ -177,6 +189,10 @@ impl Gallery {
                 index
             }
             Last => layout.len.saturating_sub(1),
+            Preview => {
+                self.preview = !self.preview && layout.len != 0;
+                index
+            }
             Larger | Smaller => {
                 let step = SIZES
                     .iter()
@@ -299,6 +315,14 @@ mod tests {
         assert_eq!(
             GalleryAction::from_event(&event(Key::Enter, Modifiers::NONE, false)),
             Some(Open)
+        );
+        assert_eq!(
+            GalleryAction::from_event(&event(Key::P, Modifiers::NONE, false)),
+            Some(Preview)
+        );
+        assert_eq!(
+            GalleryAction::from_event(&event(Key::P, Modifiers::NONE, true)),
+            None
         );
         assert_eq!(
             GalleryAction::from_event(&event(Key::Escape, Modifiers::NONE, false)),

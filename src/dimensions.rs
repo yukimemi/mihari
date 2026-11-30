@@ -90,6 +90,17 @@ impl DimensionLoader {
         state.done.clear();
         state.generation += 1;
     }
+
+    pub(crate) fn invalidate(&self, ids: &[usize]) {
+        let mut state = self.shared.state.lock().unwrap();
+        for id in ids {
+            state.done.remove(id);
+        }
+        state.queue.retain(|request| !ids.contains(&request.id));
+        if state.in_flight.is_some_and(|id| ids.contains(&id)) {
+            state.generation += 1;
+        }
+    }
 }
 
 impl Drop for DimensionLoader {
@@ -314,6 +325,9 @@ mod tests {
         expect(2);
         complete.send(Some([5, 12]))?;
         wait_for(|| loader.get(ids[2]).is_some());
+        assert_eq!(loader.get(ids[2]), Some(Some([5, 12])));
+        loader.invalidate(&[ids[1]]);
+        assert_eq!(loader.get(ids[1]), None);
         assert_eq!(loader.get(ids[2]), Some(Some([5, 12])));
         drop(loader);
         handle.join().unwrap();

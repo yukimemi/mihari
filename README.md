@@ -38,7 +38,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
 
-The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Esc` closes the preview first, then returns without changing the viewer selection. `Enter` opens the selected image, and entering the gallery again restores the selection, scroll position and thumbnail size. Gallery shortcuts do not trigger sorting or undo.
+The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused image (the blue outline). Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same image.
 
 Gallery display, search and sort shortcuts:
 
@@ -48,11 +48,19 @@ Gallery display, search and sort shortcuts:
 | `r` | Toggle image resolutions under thumbnails (EXIF rotation applied; read from headers in the background, `…` while loading, `?` if unreadable) |
 | `s` | Cycle sort: album order, name ascending, name descending (natural, case-insensitive; ties keep album order) |
 | `/` | Filter by file name (case-insensitive substring, live). `Enter` keeps the filter, `Esc` restores the previous one |
-| `Esc` | Close preview, then clear the filter, then return to the viewer |
+| `Space` | Toggle selection of the focused image; set the range anchor |
+| `Shift+Space` | Add the inclusive range from the anchor to focus in display order (if the anchor is hidden or absent, select focus and set a new anchor) |
+| `Ctrl+A` | Add all filtered images to the selection |
+| `Ctrl+Shift+A` | Clear all selections, including hidden images, and the anchor |
+| `Alt+` configured move key | Move the selected images (including hidden ones) after confirmation |
+| `u` | Undo the last move or batch |
+| `Esc` | Close preview, clear filter, clear selection, then return to the viewer |
 
-Sorting and filtering only change the gallery's display; the album order is untouched. The selected image stays selected while it is shown; if it is filtered out, the nearest following image (then the nearest preceding one) is selected. With no matches, movement, `Enter` and `p` do nothing until the filter changes. The footer shows the shown and total counts, the sort and the filter.
+Sorting and filtering only change the gallery's display; the album order is untouched. Focus stays on the same image while it is shown; if filtered out, the nearest following image (then the nearest preceding one) receives focus. With no matches, movement, `Enter` and `p` do nothing until the filter changes. Selected files retain their selection across sorts, filters, reflow and viewer round trips. The green check badge marks selected cells; the footer shows the total selected count and how many are hidden by the filter. Opening another album clears selection.
 
-Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps the selection visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
+Gallery moves require an explicit selection, even for one file. The confirmation lists the destination and the total and hidden selection counts; Cancel is the default. Tab to **Move images** and press Enter, or click it, to confirm. Archives cannot be moved. A failed move leaves that image selected; successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer still move only the active image.
+
+Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps focus visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 
 The gallery prioritizes visible thumbnails, then nearby rows. Only a bounded number of background jobs run at once; scrolling or leaving the gallery discards obsolete requests. Thumbnails are cached by source and effective pixel size, including across launches. The disk cache is stored under the platform's user cache directory (`mihari`). Source size and modification time are used to detect changes; edits that preserve both cannot be detected. Reopen an archive if it is replaced while open.
 

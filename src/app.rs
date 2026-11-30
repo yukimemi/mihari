@@ -396,12 +396,16 @@ impl Viewer {
         self.stop_slideshow(ctx);
         self.gallery = Some(if let Some((id, mut gallery)) = self.saved_gallery.take() {
             let pages = self.album.pages();
-            let selected = pages
-                .iter()
-                .position(|page| page.id == id)
-                .unwrap_or_else(|| gallery.selected.min(pages.len().saturating_sub(1)));
-            gallery.restore(selected);
-            gallery
+            let active = self.album.active();
+            match pages.iter().position(|page| page.id == id) {
+                Some(selected) if selected != active => Gallery::new(active, gallery.size),
+                selected => {
+                    let selected = selected
+                        .unwrap_or_else(|| gallery.selected.min(pages.len().saturating_sub(1)));
+                    gallery.restore(selected);
+                    gallery
+                }
+            }
         } else {
             Gallery::new(self.album.active(), self.thumbnail_size)
         });
@@ -459,13 +463,11 @@ impl Viewer {
 
     fn update_preview(&mut self, ctx: &Context) {
         let gallery = self.gallery.as_ref().unwrap();
-        let selected = if gallery.preview {
-            let start = gallery.selected.min(self.album.pages().len());
-            start..(start + 1).min(self.album.pages().len())
+        if gallery.preview {
+            self.loader.update_single(ctx, &self.album, gallery.selected);
         } else {
-            0..0
-        };
-        self.loader.update(ctx, &self.album, selected, 0);
+            self.loader.update(ctx, &self.album, 0..0, 0);
+        }
     }
 
     fn paint_gallery(&mut self, ui: &egui::Ui, canvas: Rect, footer: Rect) {
@@ -880,7 +882,6 @@ mod tests {
         gallery.preview = true;
         viewer.gallery = Some(gallery);
         viewer.gallery_key(GalleryAction::Open, &ctx);
-        viewer.album.select(0);
         viewer.enter_gallery(&ctx);
         let gallery = viewer.gallery.as_mut().unwrap();
         gallery.sync(&layout);
@@ -898,6 +899,14 @@ mod tests {
         gallery.sync(&layout);
         assert_eq!(gallery.selected, 12);
         assert!(layout.visible(gallery.top).contains(&12));
+
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        viewer.album.select(0);
+        viewer.enter_gallery(&ctx);
+        let gallery = viewer.gallery.as_mut().unwrap();
+        gallery.sync(&layout);
+        assert_eq!((gallery.selected, gallery.top, gallery.size), (0, 0, 224));
+        assert!(!gallery.preview);
         Ok(())
     }
 

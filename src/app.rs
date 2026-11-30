@@ -370,7 +370,11 @@ impl Viewer {
         let count = prompt.ids.len();
         let result = self.album.move_selected(&prompt.ids, &prompt.destination);
         if let Some((index, _)) = &mut focus {
-            *index -= result.ids.iter().filter(|id| leading_ids.contains(id)).count();
+            *index -= result
+                .ids
+                .iter()
+                .filter(|id| leading_ids.contains(id))
+                .count();
         }
         self.refresh_after_move(&result.ids, focus, ctx);
         self.notice = Some(if let Some(error) = result.error {
@@ -770,7 +774,7 @@ impl Viewer {
                 painter.rect_filled(cell, 3., Color32::from_rgba_unmultiplied(40, 160, 90, 55));
                 let badge = cell.left_top() + vec2(13., 13.);
                 painter.circle_filled(badge, 10., Color32::from_rgb(30, 130, 75));
-                let stroke = egui::Stroke::new(2., Color32::WHITE);
+                let stroke = egui::Stroke::new(2_f32, Color32::WHITE);
                 let middle = badge + vec2(-1., 4.);
                 painter.line_segment([badge + vec2(-5., 0.), middle], stroke);
                 painter.line_segment([middle, badge + vec2(5., -4.)], stroke);

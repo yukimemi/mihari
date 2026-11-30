@@ -28,6 +28,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `gg`, `G` | First, last |
 | `Ctrl-f` / `Ctrl-b`, `Ctrl-d` / `Ctrl-u` | Forward / back by full or half page jump |
 | `Ctrl-o` / `Ctrl-i` | Older / newer jump in the current album |
+| `Enter` | Open thumbnail gallery |
 | `o`, `O` | Open an image or ZIP/CBZ archive, open a folder |
 | `v`, `r` | Toggle spreads, reverse reading direction |
 | `[`, `]` | Shift the current spread back or forward by one page |
@@ -36,6 +37,10 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `s`, `t` | Toggle slideshow, toggle always-on-top |
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
+
+The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. `Enter` opens the selected image; `Esc` returns without changing the viewer selection. Gallery shortcuts do not trigger sorting or undo.
+
+Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps the selection visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 
 In spread mode, `[` and `]` change the page pairing. For example, `]` shifts pages 2–3 to 3–4, and `l` then advances to 5–6. The adjusted pairing stays in effect until you shift it again or open another album.
 
@@ -79,6 +84,7 @@ cover = true                    # Show the first page by itself in spread mode
 preload = 4                    # Pages ahead (0–8); when enabled, also keeps up to two behind
 full_page_jump = 10            # Ctrl-f / Ctrl-b, positive source page count
 half_page_jump = 5             # Ctrl-d / Ctrl-u, positive source page count
+thumbnail_size = 160           # Initial gallery size (96, 128, 160, 224, 320)
 slideshow_seconds = 5
 slideshow_always_on_top = true
 auto_update = true              # Set to false to skip automatic updates

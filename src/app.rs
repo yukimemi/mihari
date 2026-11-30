@@ -13,6 +13,7 @@ use eframe::egui::{
 use crate::{
     album::{ARCHIVE_EXTENSIONS, Album, EXTENSIONS, Page},
     config::{Config, Direction},
+    gallery::{Gallery, GalleryAction, Layout},
     input::Action,
     loader::Loader,
 };
@@ -33,6 +34,7 @@ struct NextArchivePrompt {
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
+    thumbs: Loader,
     config: Config,
     spread: bool,
     direction: Direction,
@@ -40,6 +42,8 @@ pub(crate) struct Viewer {
     manual_top: bool,
     slideshow: Option<Slideshow>,
     g_pending: bool,
+    gallery: Option<Gallery>,
+    thumbnail_size: usize,
     help: bool,
     next_archive: Option<NextArchivePrompt>,
     sort_help: String,
@@ -66,9 +70,11 @@ impl Viewer {
                 config.half_page_jump
             ),
         ];
+        let thumbnail_size = crate::config::saved_size(config.thumbnail_size);
         let mut viewer = Self {
             album,
             loader: Loader::new(ctx.clone())?,
+            thumbs: Loader::new(ctx.clone())?,
             spread: config.spread,
             direction: config.direction,
             config,
@@ -77,6 +83,8 @@ impl Viewer {
             slideshow: None,
             g_pending: false,
             help: false,
+            gallery: None,
+            thumbnail_size,
             next_archive: None,
             sort_help,
             jump_help,
@@ -171,6 +179,7 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.loader.clear();
+        self.thumbs.clear();
         Ok(())
     }
 
@@ -313,6 +322,10 @@ impl Viewer {
                     self.notice = Some(format!("Open failed: {error}"));
                 }
             }
+            Action::Gallery => {
+                self.stop_slideshow(ctx);
+                self.gallery = Some(Gallery::new(self.album.active(), self.thumbnail_size));
+            }
             Action::Spread => self.spread = !self.spread,
             Action::Direction => {
                 self.direction = match self.direction {
@@ -374,6 +387,123 @@ impl Viewer {
             _ => return false,
         }
         true
+    }
+
+    fn gallery_key(&mut self, action: GalleryAction, ctx: &Context) {
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        if self.help {
+            if matches!(action, GalleryAction::Help | GalleryAction::Back) {
+                self.help = false;
+            }
+            return;
+        }
+        if action == GalleryAction::Help {
+            self.help = true;
+            return;
+        }
+        self.notice = None;
+        if matches!(action, GalleryAction::Open | GalleryAction::Back) {
+            if action == GalleryAction::Open && !self.album.pages().is_empty() {
+                self.album.select(gallery.selected);
+            }
+            self.gallery = None;
+            self.g_pending = false;
+            self.thumbs.clear();
+            self.refresh_status(ctx);
+            return;
+        }
+        let rect = ctx.content_rect();
+        let layout = Layout::new(
+            rect.width(),
+            (rect.height() - 26.).max(0.),
+            gallery.size,
+            self.album.pages().len(),
+        );
+        gallery.apply(action, &layout);
+        if gallery.size != self.thumbnail_size {
+            self.thumbnail_size = gallery.size;
+            self.thumbs.clear();
+            if let Err(error) = crate::config::save_size(gallery.size) {
+                self.notice = Some(format!("Saving thumbnail size failed: {error}"));
+            }
+        }
+    }
+
+    fn paint_gallery(&mut self, ui: &egui::Ui, canvas: Rect, footer: Rect) {
+        let gallery = self.gallery.as_mut().unwrap();
+        let pages = self.album.pages();
+        let layout = Layout::new(canvas.width(), canvas.height(), gallery.size, pages.len());
+        gallery.sync(&layout);
+        if !self.help {
+            gallery.scroll_by(-ui.input(|input| input.smooth_scroll_delta.y), &layout);
+        }
+        let visible = layout.visible(gallery.top);
+        let retained = layout.overscan(gallery.top);
+        self.thumbs.update_range(
+            ui.ctx(),
+            &self.album,
+            visible,
+            retained.clone(),
+            gallery.size,
+        );
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, 0., BACKGROUND);
+        if pages.is_empty() {
+            centered(&painter, canvas, "No images  ·  Esc to return");
+        }
+        let left = canvas.center().x
+            - (layout.columns as f32 * layout.pitch - (layout.pitch - layout.cell)) / 2.;
+        for index in retained {
+            let row = index / layout.columns;
+            let column = index % layout.columns;
+            let cell = Rect::from_min_size(
+                pos2(
+                    left + column as f32 * layout.pitch,
+                    canvas.top() + (row as f32 - gallery.top as f32) * layout.pitch,
+                ),
+                vec2(layout.cell, layout.cell),
+            );
+            painter.rect_filled(cell, 3., Color32::from_gray(36));
+            Self::paint_page(
+                &painter,
+                cell.shrink(3_f32.min(layout.cell / 4.)),
+                self.thumbs.get(pages[index].id),
+            );
+            if index == gallery.selected {
+                painter.rect_stroke(
+                    cell,
+                    3.,
+                    egui::Stroke::new(3_f32, Color32::LIGHT_BLUE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        let painter = ui.painter_at(footer);
+        painter.rect_filled(footer, 0., Color32::from_gray(29));
+        let status = format!(
+            "Gallery  ·  {} / {}  ·  {} px  ·  Enter open / Esc back / ? help",
+            if pages.is_empty() {
+                0
+            } else {
+                gallery.selected + 1
+            },
+            pages.len(),
+            gallery.size
+        );
+        painter.text(
+            pos2(footer.left() + 9., footer.center().y),
+            Align2::LEFT_CENTER,
+            self.notice.as_deref().unwrap_or(&status),
+            FontId::proportional(13.),
+            TEXT,
+        );
+        if self.help {
+            let painter = ui.painter_at(canvas);
+            painter.rect_filled(canvas, 0., BACKGROUND);
+            self.paint_help(&painter, canvas);
+        }
     }
 
     fn set_fullscreen(&mut self, ctx: &Context, fullscreen: bool) {
@@ -463,7 +593,13 @@ impl Viewer {
     }
 
     fn paint_help(&self, painter: &Painter, canvas: Rect) {
-        let lines = [
+        let gallery_lines = [
+            "j / k  down / up    l / m  right / left    gg / G  first / last",
+            "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
+            "Mouse wheel  scroll    Enter  open selected    Esc  return",
+            "? / F1 / Esc  close help",
+        ];
+        let viewer_lines = [
             "h / k  previous    j / l  next    gg / G  first / last",
             &self.jump_help[0],
             &self.jump_help[1],
@@ -471,13 +607,19 @@ impl Viewer {
             "o  open image / archive    O  open folder",
             "v  spread    r  reading direction    Tab  select page",
             "[ / ]  shift spread back / forward by one page",
+            "Enter  gallery",
             &self.sort_help,
             "s  slideshow    t  always on top    f  fullscreen",
             "? / F1 / Esc  close help    q  quit",
         ];
+        let lines: &[&str] = if self.gallery.is_some() {
+            &gallery_lines
+        } else {
+            &viewer_lines
+        };
         let height = 21.;
         let start = canvas.center().y - height * (lines.len() - 1) as f32 / 2.;
-        for (index, line) in lines.into_iter().enumerate() {
+        for (index, &line) in lines.iter().enumerate() {
             painter.text(
                 pos2(canvas.center().x, start + index as f32 * height),
                 Align2::CENTER_CENTER,
@@ -493,14 +635,22 @@ impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let mut changed = false;
         if self.next_archive.is_none() {
-            let actions: Vec<_> =
-                ctx.input(|input| input.events.iter().filter_map(Action::from_event).collect());
-            for (action, repeat) in actions {
-                changed |= self.key(action, repeat, ctx, frame);
+            let events = ctx.input(|input| input.events.clone());
+            for event in &events {
+                if self.gallery.is_some() {
+                    if let Some(action) = GalleryAction::from_event(event) {
+                        self.gallery_key(action, ctx);
+                    }
+                } else if let Some((action, repeat)) = Action::from_event(event) {
+                    changed |= self.key(action, repeat, ctx, frame);
+                }
                 if self.next_archive.is_some() {
                     break;
                 }
             }
+        }
+        if self.gallery.is_some() {
+            return;
         }
         let visible = self.visible();
         self.loader
@@ -517,6 +667,10 @@ impl eframe::App for Viewer {
         let bottom = (rect.bottom() - 26.).max(rect.top());
         let canvas = Rect::from_min_max(rect.min, pos2(rect.right(), bottom));
         let footer = Rect::from_min_max(pos2(rect.left(), bottom), rect.max);
+        if self.gallery.is_some() {
+            self.paint_gallery(ui, canvas, footer);
+            return;
+        }
         let visible = self.visible();
         self.paint_canvas(
             &ui.painter_at(canvas),
@@ -593,4 +747,40 @@ fn centered(painter: &Painter, rect: Rect, message: &str) {
         FontId::proportional(14.),
         TEXT,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_return_commits_only_on_enter() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.album.select(1);
+        viewer.gallery = Some(Gallery::new(2, 160));
+        viewer.gallery_key(GalleryAction::Help, &ctx);
+        assert!(viewer.help);
+        viewer.gallery_key(GalleryAction::Down, &ctx);
+        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 2);
+        viewer.gallery_key(GalleryAction::Back, &ctx);
+        assert!(!viewer.help);
+        assert!(viewer.gallery.is_some());
+        viewer.gallery_key(GalleryAction::Back, &ctx);
+        assert_eq!(viewer.album.active(), 1);
+        assert!(viewer.gallery.is_none());
+        viewer.gallery = Some(Gallery::new(2, 160));
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        assert_eq!(viewer.album.active(), 2);
+        assert!(viewer.gallery.is_none());
+        Ok(())
+    }
 }

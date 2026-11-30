@@ -1071,7 +1071,7 @@ mod tests {
                         *slot = Some((job, ticket, remaining - 1));
                     } else {
                         let index = index_of(&job.key);
-                        let result = if index % 97 == 0 {
+                        let result = if index.is_multiple_of(97) {
                             failures += 1;
                             Decoded::Error("synthetic decode failure".into())
                         } else {
@@ -1084,15 +1084,15 @@ mod tests {
                         });
                     }
                 }
-                if slot.is_none() {
-                    if let Some((job, ticket)) = schedule.take(worker == 0) {
-                        let index = index_of(&job.key);
-                        let remaining = if index % 13 == 0 { 3 } else { 1 };
-                        *slot = Some((job, ticket, remaining));
-                        decoded += 1;
-                        if frame >= 140 {
-                            warm_decodes += 1;
-                        }
+                if slot.is_none()
+                    && let Some((job, ticket)) = schedule.take(worker == 0)
+                {
+                    let index = index_of(&job.key);
+                    let remaining = if index.is_multiple_of(13) { 3 } else { 1 };
+                    *slot = Some((job, ticket, remaining));
+                    decoded += 1;
+                    if frame >= 140 {
+                        warm_decodes += 1;
                     }
                 }
             }

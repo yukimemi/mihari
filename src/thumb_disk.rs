@@ -326,7 +326,7 @@ fn read_image(file: &File, stamp: &Stamp, side: u32) -> io::Result<egui::ColorIm
         let chunk = ((count - pixels.len()) * 4).min(buffer.len());
         reader.read_exact(&mut buffer[..chunk])?;
         hash.write(&buffer[..chunk]);
-        pixels.extend(buffer[..chunk].chunks_exact(4).map(|pixel| {
+        pixels.extend(buffer[..chunk].as_chunks::<4>().0.iter().map(|pixel| {
             egui::Color32::from_rgba_premultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
         }));
     }
@@ -368,8 +368,8 @@ fn write_image(
     let mut buffer = [0; 4096];
     for pixels in image.pixels.chunks(buffer.len() / 4) {
         let bytes = &mut buffer[..pixels.len() * 4];
-        for (chunk, pixel) in bytes.chunks_exact_mut(4).zip(pixels) {
-            chunk.copy_from_slice(&pixel.to_array());
+        for (chunk, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            *chunk = pixel.to_array();
         }
         hash.write(bytes);
         writer.write_all(bytes)?;

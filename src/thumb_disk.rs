@@ -1,6 +1,5 @@
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    hash::{DefaultHasher, Hasher},
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -10,12 +9,30 @@ use eframe::egui;
 
 use crate::album::PageSource;
 
-const MAGIC: &[u8; 8] = b"MIHARI01";
+const MAGIC: &[u8; 8] = b"MIHARI02";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_PIXELS: usize = 1024 * 1024;
 const RESCAN_WRITES: usize = 128;
 const FIXED_BYTES: u64 = 32;
+
+struct StableHash(u64);
+
+impl StableHash {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp(Vec<u8>);
@@ -181,7 +198,7 @@ impl DiskCache {
 
     fn entry_path(&self, stamp: &Stamp, side: u32) -> Option<PathBuf> {
         let root = self.root.as_ref()?;
-        let mut hash = DefaultHasher::new();
+        let mut hash = StableHash::new();
         hash.write(&stamp.0);
         hash.write(&side.to_le_bytes());
         Some(root.join(format!("{:016x}.thumb", hash.finish())))
@@ -302,7 +319,7 @@ fn read_image(file: &File, stamp: &Stamp, side: u32) -> io::Result<egui::ColorIm
     if len != entry_size(stamp, count) {
         return Err(invalid());
     }
-    let mut hash = DefaultHasher::new();
+    let mut hash = StableHash::new();
     hash.write(&dimensions);
     let mut pixels = Vec::with_capacity(count);
     while pixels.len() < count {
@@ -346,7 +363,7 @@ fn write_image(
     dimensions[..4].copy_from_slice(&width.to_le_bytes());
     dimensions[4..].copy_from_slice(&height.to_le_bytes());
     writer.write_all(&dimensions)?;
-    let mut hash = DefaultHasher::new();
+    let mut hash = StableHash::new();
     hash.write(&dimensions);
     let mut buffer = [0; 4096];
     for pixels in image.pixels.chunks(buffer.len() / 4) {
@@ -369,6 +386,17 @@ mod tests {
     use super::*;
     use crate::album::Album;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn stable_hash_matches_fnv1a_and_is_independent_of_chunks() {
+        let mut hash = StableHash::new();
+        hash.write(b"hello");
+        assert_eq!(hash.finish(), 0xa430_d846_80aa_bd0b);
+        let mut split = StableHash::new();
+        split.write(b"he");
+        split.write(b"llo");
+        assert_eq!(split.finish(), hash.finish());
+    }
 
     fn cache(root: &Path) -> DiskCache {
         DiskCache::open(Some(root.join("cache")), MAX_BYTES, MAX_ENTRIES)

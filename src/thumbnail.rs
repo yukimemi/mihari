@@ -3,7 +3,10 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -24,7 +27,7 @@ const MAX_READY: usize = 8;
 const MAX_UPLOADS: usize = 4;
 const UPLOAD_BUDGET: Duration = Duration::from_millis(4);
 const REVALIDATE_AFTER: Duration = Duration::from_secs(5);
-const RETRY_AFTER: Duration = Duration::from_secs(3);
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SourceKey {
@@ -103,16 +106,20 @@ struct Schedule {
     ready: VecDeque<Completed>,
     generation: u64,
     sequence: u64,
+    queue_peak: usize,
+    cancelled: u64,
     stopped: bool,
 }
 
 impl Schedule {
     fn replace(&mut self, demand: &mut HashMap<Key, Demand>, pending: &mut VecDeque<Job>) {
+        let previous_active = self.active.len();
         self.active.retain(|key, active| {
             demand
                 .get(key)
                 .is_some_and(|item| item.visible || !active.visible_only)
         });
+        self.cancelled += (previous_active - self.active.len()) as u64;
         self.ready.retain(|item| {
             self.active
                 .get(&item.key)
@@ -120,6 +127,7 @@ impl Schedule {
         });
         pending.retain(|job| !self.active.contains_key(&job.key));
         pending.truncate(MAX_PENDING);
+        self.queue_peak = self.queue_peak.max(pending.len());
         std::mem::swap(&mut self.demand, demand);
         std::mem::swap(&mut self.pending, pending);
         demand.clear();
@@ -131,6 +139,7 @@ impl Schedule {
         self.sequence = 0;
         self.demand.clear();
         self.pending.clear();
+        self.cancelled += self.active.len() as u64;
         self.active.clear();
         self.ready.clear();
     }
@@ -184,10 +193,33 @@ impl Schedule {
 }
 
 #[derive(Default)]
+struct Counters {
+    decodes: AtomicU64,
+    disk_hits: AtomicU64,
+    failures: AtomicU64,
+    unchanged: AtomicU64,
+    memory_hits: AtomicU64,
+}
+
+impl Counters {
+    fn report(&self, queue_peak: usize, cancelled: u64) -> String {
+        format!(
+            "thumbnail stats: decodes={} disk-hits={} cancelled={cancelled} failures={} unchanged={} memory-hits={} queue-peak={queue_peak}",
+            self.decodes.load(Relaxed),
+            self.disk_hits.load(Relaxed),
+            self.failures.load(Relaxed),
+            self.unchanged.load(Relaxed),
+            self.memory_hits.load(Relaxed),
+        )
+    }
+}
+
+#[derive(Default)]
 struct Work {
     schedule: Mutex<Schedule>,
     changed: Condvar,
     disk: OnceLock<Mutex<DiskCache>>,
+    counters: Counters,
 }
 
 impl Work {
@@ -245,6 +277,9 @@ fn worker(ctx: egui::Context, work: Arc<Work>, visible_only: bool) {
         let Some((result, persist)) = process(job, &work, ticket) else {
             continue;
         };
+        if matches!(&result, Decoded::Error(_)) {
+            work.counters.failures.fetch_add(1, Relaxed);
+        }
         if work.publish(Completed {
             key: Arc::clone(&key),
             ticket,
@@ -279,6 +314,7 @@ fn process(job: Job, work: &Work, ticket: Ticket) -> Option<(Decoded, Persistenc
         return None;
     }
     if job.previous.as_ref() == Some(&stamp) {
+        work.counters.unchanged.fetch_add(1, Relaxed);
         return Some((Decoded::Unchanged, None));
     }
     let disk_image = {
@@ -289,14 +325,16 @@ fn process(job: Job, work: &Work, ticket: Ticket) -> Option<(Decoded, Persistenc
         disk.get(&stamp, job.key.side)
     };
     let (image, generated) = if let Some(image) = disk_image {
+        work.counters.disk_hits.fetch_add(1, Relaxed);
         (image, false)
     } else {
         if !current() {
             return None;
         }
-        match decode_thumbnail(job.source.clone(), job.jpeg_xl, job.key.side) {
+        work.counters.decodes.fetch_add(1, Relaxed);
+        match guarded_decode(|| decode_thumbnail(job.source.clone(), job.jpeg_xl, job.key.side)) {
             Ok(image) => (image, true),
-            Err(error) => return Some((Decoded::Error(error.to_string()), None)),
+            Err(error) => return Some((Decoded::Error(error), None)),
         }
     };
     if !current() {
@@ -310,6 +348,14 @@ fn process(job: Job, work: &Work, ticket: Ticket) -> Option<(Decoded, Persistenc
     let image = Arc::new(image);
     let persist = generated.then(|| (stamp.clone(), Arc::clone(&image)));
     Some((Decoded::Image(stamp, image), persist))
+}
+
+fn guarded_decode<E: std::fmt::Display>(
+    decode: impl FnOnce() -> Result<egui::ColorImage, E>,
+) -> Result<egui::ColorImage, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
+        .map_err(|_| "thumbnail decoder panicked".to_owned())?
+        .map_err(|error| error.to_string())
 }
 
 struct CacheEntry {
@@ -399,6 +445,7 @@ pub(crate) struct ThumbnailLoader {
     side: u32,
     previous_start: Option<usize>,
     forward: bool,
+    log_stats: bool,
 }
 
 impl ThumbnailLoader {
@@ -431,6 +478,7 @@ impl ThumbnailLoader {
             side: 0,
             previous_start: None,
             forward: true,
+            log_stats: std::env::var_os("MIHARI_THUMBNAIL_STATS").is_some(),
         })
     }
 
@@ -491,6 +539,9 @@ impl ThumbnailLoader {
             let previous = if let Some(cached) = self.cache.entries.get_mut(&key) {
                 cached.rank = rank;
                 if now < cached.next_check {
+                    if self.log_stats {
+                        self.work.counters.memory_hits.fetch_add(1, Relaxed);
+                    }
                     next_check = Some(
                         next_check
                             .map_or(cached.next_check, |old: Instant| old.min(cached.next_check)),
@@ -543,9 +594,26 @@ impl ThumbnailLoader {
 
     pub(crate) fn clear(&mut self) {
         self.work.reset(false);
+        if self.previous_start.is_some() {
+            self.report_stats();
+        }
         self.by_id.clear();
         self.previous_start = None;
         self.forward = true;
+    }
+
+    fn report_stats(&self) {
+        if self.log_stats {
+            let schedule = self.work.schedule.lock().unwrap();
+            if schedule.queue_peak > 0 {
+                eprintln!(
+                    "{}",
+                    self.work
+                        .counters
+                        .report(schedule.queue_peak, schedule.cancelled)
+                );
+            }
+        }
     }
 
     pub(crate) fn get(&self, id: usize) -> Option<Result<&egui::TextureHandle, &str>> {
@@ -564,6 +632,7 @@ impl ThumbnailLoader {
 impl Drop for ThumbnailLoader {
     fn drop(&mut self) {
         self.work.reset(true);
+        self.report_stats();
     }
 }
 
@@ -603,6 +672,110 @@ fn priority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_panic_becomes_error_and_next_decode_succeeds() {
+        let failed = guarded_decode::<io::Error>(|| panic!("decoder panic"));
+        assert_eq!(failed.unwrap_err(), "thumbnail decoder panicked");
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        assert_eq!(
+            guarded_decode(|| Ok::<_, io::Error>(image.clone())).unwrap(),
+            image
+        );
+    }
+
+    #[test]
+    #[ignore = "real-file browsing measurement"]
+    fn navigation_10k_files() -> anyhow::Result<()> {
+        let images = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let mut ppm = b"P6\n64 64\n255\n".to_vec();
+        ppm.resize(ppm.len() + 64 * 64 * 3, 128);
+        for index in 0..10_000 {
+            std::fs::write(images.path().join(format!("{index:05}.ppm")), &ppm)?;
+        }
+        let album = Album::open(images.path(), false)?;
+        assert_eq!(album.pages().len(), 10_000);
+        let ctx = egui::Context::default();
+        for phase in ["cold", "warm"] {
+            let work = Arc::new(Work::default());
+            assert!(
+                work.disk
+                    .set(Mutex::new(DiskCache::open(
+                        Some(cache.path().to_owned()),
+                        256 * 1024 * 1024,
+                        4096,
+                    )))
+                    .is_ok()
+            );
+            let mut loader = ThumbnailLoader::with_work(ctx.clone(), Arc::clone(&work))?;
+            loader.log_stats = true;
+            let mut timings = Vec::new();
+            let started = Instant::now();
+            for row in (0..200).chain([990usize]) {
+                let top = row * 10;
+                let frame = Instant::now();
+                loader.update_range(
+                    &ctx,
+                    &album,
+                    top..top + 60,
+                    top.saturating_sub(50)..(top + 110).min(10_000),
+                    96,
+                );
+                timings.push(frame.elapsed());
+                thread::sleep(Duration::from_millis(2));
+            }
+            let jumped = Instant::now();
+            loop {
+                loader.update_range(&ctx, &album, 9900..9960, 9850..10_000, 96);
+                if (9900..9960).all(|index| {
+                    loader
+                        .get(album.pages()[index].id)
+                        .is_some_and(|result| result.is_ok())
+                }) {
+                    break;
+                }
+                assert!(jumped.elapsed() < Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            let settle = jumped.elapsed();
+            // Let the last visible writes finish before reopening the disk cache.
+            loop {
+                let mut disk = work.disk().lock().unwrap();
+                let persisted = (9900..9960).all(|index| {
+                    let stamp = source_stamp(&album.source(&album.pages()[index])).unwrap();
+                    disk.get(&stamp, loader.side).is_some()
+                });
+                drop(disk);
+                if persisted {
+                    break;
+                }
+                assert!(jumped.elapsed() < Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(loader);
+            let timeout = Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&work) > 1 {
+                assert!(Instant::now() < timeout);
+                thread::sleep(Duration::from_millis(1));
+            }
+            timings.sort_unstable();
+            let schedule = work.schedule.lock().unwrap();
+            eprintln!(
+                "10k files {phase}: total={:?} settle-after-jump={settle:?} update-p95={:?} update-p99={:?} {}",
+                started.elapsed(),
+                timings[timings.len() * 95 / 100],
+                timings[timings.len() * 99 / 100],
+                work.counters
+                    .report(schedule.queue_peak, schedule.cancelled),
+            );
+            assert!(work.counters.decodes.load(Relaxed) < 2500);
+            if phase == "warm" {
+                assert!(work.counters.disk_hits.load(Relaxed) >= 60);
+            }
+        }
+        Ok(())
+    }
 
     fn key(index: usize, side: u32) -> Key {
         Arc::new(SourceKey {

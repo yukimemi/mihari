@@ -46,6 +46,8 @@ The gallery prioritizes visible thumbnails, then nearby rows. Only a bounded num
 
 The memory thumbnail cache is limited to 64 MiB and 2,048 entries; the persistent cache targets 256 MiB and 4,096 entries. To reproduce the gallery's 10,000-item scheduling and cold/warm archive measurements, run `cargo test --locked --bin mihari navigation_10k -- --nocapture`. These headless checks measure frame-update work rather than GPU presentation latency.
 
+Set `MIHARI_THUMBNAIL_STATS=1` to print cumulative decode attempts, disk and memory hits, cancelled active requests, failures, unchanged sources and peak queue length to stderr when leaving the gallery or exiting. Failed thumbnails are retried after 30 seconds. For a continuous-scroll measurement using 10,000 individual image files, run `cargo test --release --locked --bin mihari navigation_10k_files -- --ignored --nocapture`.
+
 In spread mode, `[` and `]` change the page pairing. For example, `]` shifts pages 2–3 to 3–4, and `l` then advances to 5–6. The adjusted pairing stays in effect until you shift it again or open another album.
 
 Page jumps count source images from the selected page, regardless of reading direction. In spread mode they preserve the current pairing and move to the adjacent spread if the target would remain in the current spread. Jumps stop at album bounds without opening another archive. Page jumps and `gg` / `G` record the previous location when the visible page or spread changes; a new jump discards newer history. Opening another album resets jump history. Moved images are removed from history even if restored by undo.

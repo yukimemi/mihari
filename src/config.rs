@@ -201,6 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn gallery_navigation_preserves_move_destination_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[move]\nm = 'lower'\nH = 'upper'").unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert!(config.move_keys.contains_key(&'m'));
+        assert!(config.move_keys.contains_key(&'H'));
+        std::fs::write(&path, "[move]\nh = 'reserved'").unwrap();
+        let error = Config::load(Some(&path)).err().unwrap();
+        assert!(format!("{error:#}").contains("move key 'h' is reserved"));
+    }
+
+    #[test]
     fn gallery_size_persists_and_invalid_state_falls_back() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("state").join("thumbnail-size");

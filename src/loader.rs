@@ -26,6 +26,7 @@ struct Job {
     source: PageSource,
     jpeg_xl: bool,
     max_side: u32,
+    thumbnail: bool,
 }
 
 type Decoded = Result<egui::ColorImage, String>;
@@ -172,6 +173,7 @@ impl Loader {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")),
                 max_side: max_side as u32,
+                thumbnail: false,
             };
             if self.jobs.try_send(job).is_ok() {
                 self.pending = Some(page.id);
@@ -211,17 +213,34 @@ impl Drop for Loader {
     }
 }
 
+pub(crate) fn decode_thumbnail(
+    source: PageSource,
+    jpeg_xl: bool,
+    max_side: u32,
+) -> image::ImageResult<egui::ColorImage> {
+    decode(Job {
+        source,
+        jpeg_xl,
+        max_side,
+        thumbnail: true,
+    })
+}
+
 fn decode(job: Job) -> image::ImageResult<egui::ColorImage> {
     match job.source {
-        PageSource::File(path) => {
-            decode_reader(ImageReader::open(path)?, job.jpeg_xl, job.max_side)
-        }
+        PageSource::File(path) => decode_reader(
+            ImageReader::open(path)?,
+            job.jpeg_xl,
+            job.max_side,
+            job.thumbnail,
+        ),
         PageSource::Archive { archive, index } => {
             let bytes = archive.read_entry(index)?;
             decode_reader(
                 ImageReader::new(Cursor::new(bytes)),
                 job.jpeg_xl,
                 job.max_side,
+                job.thumbnail,
             )
         }
     }
@@ -231,15 +250,22 @@ fn decode_reader(
     reader: ImageReader<impl BufRead + Seek>,
     jpeg_xl: bool,
     max_side: u32,
+    thumbnail: bool,
 ) -> image::ImageResult<egui::ColorImage> {
     if jpeg_xl {
         // JPEG XL decoding already applies the codestream orientation.
-        decode_image(JxlDecoder::new(reader.into_inner())?, max_side, false)
+        decode_image(
+            JxlDecoder::new(reader.into_inner())?,
+            max_side,
+            false,
+            thumbnail,
+        )
     } else {
         decode_image(
             reader.with_guessed_format()?.into_decoder()?,
             max_side,
             true,
+            thumbnail,
         )
     }
 }
@@ -248,6 +274,7 @@ fn decode_image(
     mut decoder: impl ImageDecoder,
     max_side: u32,
     apply_exif_orientation: bool,
+    thumbnail: bool,
 ) -> image::ImageResult<egui::ColorImage> {
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
@@ -257,6 +284,9 @@ fn decode_image(
     }
     // Match ImageReader::decode's allocation accounting while retaining access to metadata.
     let mut limits = Limits::default();
+    if thumbnail {
+        limits.max_alloc = Some(256 * 1024 * 1024);
+    }
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
     let orientation = if apply_exif_orientation {
@@ -317,7 +347,7 @@ mod tests {
             decoder.orientation()?,
             image::metadata::Orientation::Rotate90
         );
-        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), true, 4096)?;
+        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), true, 4096, false)?;
         assert_eq!(image.size, [12, 5]);
         Ok(())
     }
@@ -335,7 +365,7 @@ mod tests {
         bytes.extend_from_slice(EXIF_ROTATE_90);
         bytes.extend_from_slice(&jpeg[2..]);
 
-        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), false, 4096)?;
+        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), false, 4096, false)?;
         assert_eq!(image.size, [5, 12]);
         Ok(())
     }
@@ -377,6 +407,7 @@ mod tests {
                     source: album.source(page),
                     jpeg_xl: false,
                     max_side: 4096,
+                    thumbnail: false,
                 })?;
                 Ok((
                     page.path.file_name().unwrap().to_str().unwrap(),

@@ -16,6 +16,7 @@ use crate::{
     gallery::{Gallery, GalleryAction, Layout},
     input::Action,
     loader::Loader,
+    thumbnail::ThumbnailLoader,
 };
 
 const BACKGROUND: Color32 = Color32::from_gray(18);
@@ -34,7 +35,7 @@ struct NextArchivePrompt {
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
-    thumbs: Loader,
+    thumbs: ThumbnailLoader,
     config: Config,
     spread: bool,
     direction: Direction,
@@ -74,7 +75,7 @@ impl Viewer {
         let mut viewer = Self {
             album,
             loader: Loader::new(ctx.clone())?,
-            thumbs: Loader::new(ctx.clone())?,
+            thumbs: ThumbnailLoader::new(ctx.clone())?,
             spread: config.spread,
             direction: config.direction,
             config,
@@ -323,6 +324,7 @@ impl Viewer {
                 }
             }
             Action::Gallery => {
+                self.loader.clear();
                 self.stop_slideshow(ctx);
                 self.gallery = Some(Gallery::new(self.album.active(), self.thumbnail_size));
             }

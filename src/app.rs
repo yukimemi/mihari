@@ -44,6 +44,7 @@ pub(crate) struct Viewer {
     slideshow: Option<Slideshow>,
     g_pending: bool,
     gallery: Option<Gallery>,
+    saved_gallery: Option<(usize, Gallery)>,
     thumbnail_size: usize,
     help: bool,
     next_archive: Option<NextArchivePrompt>,
@@ -85,6 +86,7 @@ impl Viewer {
             g_pending: false,
             help: false,
             gallery: None,
+            saved_gallery: None,
             thumbnail_size,
             next_archive: None,
             sort_help,
@@ -179,6 +181,7 @@ impl Viewer {
 
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
+        self.saved_gallery = None;
         self.loader.clear();
         self.thumbs.clear();
         Ok(())
@@ -324,9 +327,7 @@ impl Viewer {
                 }
             }
             Action::Gallery => {
-                self.loader.clear();
-                self.stop_slideshow(ctx);
-                self.gallery = Some(Gallery::new(self.album.active(), self.thumbnail_size));
+                self.enter_gallery(ctx);
             }
             Action::Spread => self.spread = !self.spread,
             Action::Direction => {
@@ -391,6 +392,21 @@ impl Viewer {
         true
     }
 
+    fn enter_gallery(&mut self, ctx: &Context) {
+        self.stop_slideshow(ctx);
+        self.gallery = Some(if let Some((id, mut gallery)) = self.saved_gallery.take() {
+            let pages = self.album.pages();
+            let selected = pages
+                .iter()
+                .position(|page| page.id == id)
+                .unwrap_or_else(|| gallery.selected.min(pages.len().saturating_sub(1)));
+            gallery.restore(selected);
+            gallery
+        } else {
+            Gallery::new(self.album.active(), self.thumbnail_size)
+        });
+    }
+
     fn gallery_key(&mut self, action: GalleryAction, ctx: &Context) {
         let Some(gallery) = &mut self.gallery else {
             return;
@@ -406,11 +422,19 @@ impl Viewer {
             return;
         }
         self.notice = None;
+        if action == GalleryAction::Back && gallery.preview {
+            gallery.preview = false;
+            return;
+        }
         if matches!(action, GalleryAction::Open | GalleryAction::Back) {
-            if action == GalleryAction::Open && !self.album.pages().is_empty() {
+            let mut gallery = self.gallery.take().unwrap();
+            if action == GalleryAction::Open
+                && let Some(id) = self.album.pages().get(gallery.selected).map(|page| page.id)
+            {
                 self.album.select(gallery.selected);
+                gallery.restore(gallery.selected);
+                self.saved_gallery = Some((id, gallery));
             }
-            self.gallery = None;
             self.g_pending = false;
             self.thumbs.clear();
             self.refresh_status(ctx);
@@ -433,12 +457,23 @@ impl Viewer {
         }
     }
 
+    fn update_preview(&mut self, ctx: &Context) {
+        let gallery = self.gallery.as_ref().unwrap();
+        let selected = if gallery.preview {
+            let start = gallery.selected.min(self.album.pages().len());
+            start..(start + 1).min(self.album.pages().len())
+        } else {
+            0..0
+        };
+        self.loader.update(ctx, &self.album, selected, 0);
+    }
+
     fn paint_gallery(&mut self, ui: &egui::Ui, canvas: Rect, footer: Rect) {
         let gallery = self.gallery.as_mut().unwrap();
         let pages = self.album.pages();
         let layout = Layout::new(canvas.width(), canvas.height(), gallery.size, pages.len());
         gallery.sync(&layout);
-        if !self.help {
+        if !self.help && !gallery.preview {
             gallery.scroll_by(-ui.input(|input| input.smooth_scroll_delta.y), &layout);
         }
         let visible = layout.visible(gallery.top);
@@ -482,10 +517,42 @@ impl Viewer {
                 );
             }
         }
+        if gallery.preview
+            && let Some(page) = pages.get(gallery.selected)
+        {
+            painter.rect_filled(canvas, 0., Color32::from_black_alpha(210));
+            let popup = Rect::from_center_size(canvas.center(), canvas.size() * 0.9);
+            painter.rect_filled(popup, 4., BACKGROUND);
+            let label_height = 28_f32.min(popup.height() / 4.);
+            let bounds = Rect::from_min_max(
+                popup.min,
+                pos2(popup.right(), popup.bottom() - label_height),
+            );
+            let image = self
+                .loader
+                .get(page.id)
+                .or_else(|| self.thumbs.get(page.id).filter(|result| result.is_ok()));
+            Self::paint_page(&painter, bounds, image);
+            painter.with_clip_rect(popup).text(
+                pos2(popup.center().x, popup.bottom() - label_height / 2.),
+                Align2::CENTER_CENTER,
+                format!(
+                    "{}  ·  {} / {}",
+                    page.path
+                        .file_name()
+                        .unwrap_or(page.path.as_os_str())
+                        .to_string_lossy(),
+                    gallery.selected + 1,
+                    pages.len()
+                ),
+                FontId::proportional(14.),
+                TEXT,
+            );
+        }
         let painter = ui.painter_at(footer);
         painter.rect_filled(footer, 0., Color32::from_gray(29));
         let status = format!(
-            "Gallery  ·  {} / {}  ·  {} px  ·  Enter open / Esc back / ? help",
+            "Gallery  ·  {} / {}  ·  {} px  ·  p preview / Enter open / Esc back / ? help",
             if pages.is_empty() {
                 0
             } else {
@@ -598,7 +665,8 @@ impl Viewer {
         let gallery_lines = [
             "j / k  down / up    l / m  right / left    gg / G  first / last",
             "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
-            "Mouse wheel  scroll    Enter  open selected    Esc  return",
+            "p  toggle preview    Enter  open selected    Esc  close preview / return",
+            "Mouse wheel  scroll (gallery only)",
             "? / F1 / Esc  close help",
         ];
         let viewer_lines = [
@@ -652,6 +720,7 @@ impl eframe::App for Viewer {
             }
         }
         if self.gallery.is_some() {
+            self.update_preview(ctx);
             return;
         }
         let visible = self.visible();
@@ -769,6 +838,8 @@ mod tests {
         )?;
         viewer.album.select(1);
         viewer.gallery = Some(Gallery::new(2, 160));
+        viewer.gallery_key(GalleryAction::Preview, &ctx);
+        assert!(viewer.gallery.as_ref().unwrap().preview);
         viewer.gallery_key(GalleryAction::Help, &ctx);
         assert!(viewer.help);
         viewer.gallery_key(GalleryAction::Down, &ctx);
@@ -776,6 +847,9 @@ mod tests {
         viewer.gallery_key(GalleryAction::Back, &ctx);
         assert!(!viewer.help);
         assert!(viewer.gallery.is_some());
+        assert!(viewer.gallery.as_ref().unwrap().preview);
+        viewer.gallery_key(GalleryAction::Back, &ctx);
+        assert!(!viewer.gallery.as_ref().unwrap().preview);
         viewer.gallery_key(GalleryAction::Back, &ctx);
         assert_eq!(viewer.album.active(), 1);
         assert!(viewer.gallery.is_none());
@@ -783,6 +857,91 @@ mod tests {
         viewer.gallery_key(GalleryAction::Open, &ctx);
         assert_eq!(viewer.album.active(), 2);
         assert!(viewer.gallery.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_round_trip_restores_identity_and_scroll() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for index in 0..20 {
+            std::fs::write(folder.path().join(format!("{index}.png")), [])?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        let layout = Layout::new(456., 448., 224, 20);
+        let mut gallery = Gallery::new(12, 224);
+        gallery.sync(&layout);
+        gallery.scroll_by(layout.pitch, &layout);
+        let top = gallery.top;
+        gallery.preview = true;
+        viewer.gallery = Some(gallery);
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        viewer.album.select(0);
+        viewer.enter_gallery(&ctx);
+        let gallery = viewer.gallery.as_mut().unwrap();
+        gallery.sync(&layout);
+        assert_eq!(
+            (gallery.selected, gallery.top, gallery.size),
+            (12, top, 224)
+        );
+        assert!(!gallery.preview);
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        let sorted = tempfile::tempdir()?;
+        viewer.album.move_active(sorted.path())?;
+        viewer.enter_gallery(&ctx);
+        let gallery = viewer.gallery.as_mut().unwrap();
+        let layout = Layout::new(456., 448., 224, 19);
+        gallery.sync(&layout);
+        assert_eq!(gallery.selected, 12);
+        assert!(layout.visible(gallery.top).contains(&12));
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_preview_rapid_navigation_loads_final_selection() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for (index, width) in [13, 23, 33].into_iter().enumerate() {
+            image::RgbImage::new(width, 7).save(folder.path().join(format!("{index}.png")))?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::Preview, &ctx);
+        viewer.update_preview(&ctx);
+        for action in [
+            GalleryAction::Right,
+            GalleryAction::Left,
+            GalleryAction::Right,
+            GalleryAction::Right,
+        ] {
+            viewer.gallery_key(action, &ctx);
+            viewer.update_preview(&ctx);
+        }
+        let pages = viewer.album.pages();
+        let ids = [pages[0].id, pages[1].id, pages[2].id];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            viewer.update_preview(&ctx);
+            assert!(viewer.loader.get(ids[0]).is_none());
+            assert!(viewer.loader.get(ids[1]).is_none());
+            if let Some(result) = viewer.loader.get(ids[2]) {
+                assert_eq!(result.unwrap().size(), [33, 7]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        assert_eq!(viewer.album.active(), 2);
+        assert!(viewer.loader.get(ids[2]).unwrap().is_ok());
         Ok(())
     }
 }

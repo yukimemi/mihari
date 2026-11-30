@@ -632,6 +632,25 @@ impl ThumbnailLoader {
         self.forward = true;
     }
 
+    pub(crate) fn invalidate(&mut self, id: usize) {
+        let Some(entry) = self.by_id.remove(&id) else {
+            return;
+        };
+        let key = entry.key;
+        if let Some(cached) = self.cache.entries.remove(&key) {
+            self.cache.bytes -= cached.bytes;
+        }
+        let mut schedule = self.work.schedule.lock().unwrap();
+        schedule.demand.remove(&key);
+        schedule.pending.retain(|job| job.key != key);
+        schedule.ready.retain(|item| item.key != key);
+        if schedule.active.remove(&key).is_some() {
+            schedule.cancelled += 1;
+        }
+        drop(schedule);
+        self.work.changed.notify_all();
+    }
+
     fn report_stats(&self) {
         if self.log_stats {
             let schedule = self.work.schedule.lock().unwrap();

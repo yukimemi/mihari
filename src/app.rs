@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io,
     ops::Range,
     path::{Path, PathBuf},
@@ -56,6 +57,8 @@ struct NextArchivePrompt {
 
 struct MovePrompt {
     destination: PathBuf,
+    ids: HashSet<usize>,
+    hidden: usize,
     shown_at: Option<u64>,
 }
 
@@ -286,7 +289,6 @@ impl Viewer {
         let Some(prompt) = &mut self.move_prompt else {
             return;
         };
-        let gallery = self.gallery.as_ref().unwrap();
         let frame = ctx.cumulative_frame_nr();
         let ready = *prompt.shown_at.get_or_insert(frame) != frame;
         ctx.input_mut(|input| {
@@ -306,8 +308,8 @@ impl Viewer {
             ui.heading("Move selected images?");
             ui.label(format!(
                 "{} images ({} hidden by filter)",
-                gallery.selected_ids().len(),
-                gallery.hidden_count()
+                prompt.ids.len(),
+                prompt.hidden
             ));
             ui.label(prompt.destination.display().to_string());
             ui.horizontal(|ui| {
@@ -327,7 +329,7 @@ impl Viewer {
             self.move_prompt = None;
         } else if modal.inner {
             let prompt = self.move_prompt.take().unwrap();
-            self.move_selection(&prompt.destination, ctx);
+            self.move_selection(prompt, ctx);
         } else {
             return;
         }
@@ -345,9 +347,9 @@ impl Viewer {
         }
         for &id in ids {
             self.loader.invalidate(id);
+            self.thumbs.invalidate(id);
         }
-        self.thumbs.clear();
-        self.dims.clear();
+        self.dims.invalidate(ids);
         let pages = self.album.pages();
         if let Some(gallery) = &mut self.gallery {
             let index = focus.map_or(self.album.active(), |(index, id)| {
@@ -361,13 +363,15 @@ impl Viewer {
         self.refresh_status(ctx);
     }
 
-    fn move_selection(&mut self, destination: &Path, ctx: &Context) {
-        let focus = self.gallery_focus();
-        let gallery = self.gallery.as_ref().unwrap();
-        let count = gallery.selected_ids().len();
-        let result = self
-            .album
-            .move_selected(gallery.selected_ids(), destination);
+    fn move_selection(&mut self, prompt: MovePrompt, ctx: &Context) {
+        let mut focus = self.gallery_focus();
+        let leading = focus.map_or(&[][..], |(index, _)| &self.album.pages()[..index]);
+        let leading_ids: HashSet<_> = leading.iter().map(|page| page.id).collect();
+        let count = prompt.ids.len();
+        let result = self.album.move_selected(&prompt.ids, &prompt.destination);
+        if let Some((index, _)) = &mut focus {
+            *index -= result.ids.iter().filter(|id| leading_ids.contains(id)).count();
+        }
         self.refresh_after_move(&result.ids, focus, ctx);
         self.notice = Some(if let Some(error) = result.error {
             format!("Moved {}/{}: {error}", result.ids.len(), count)
@@ -593,17 +597,19 @@ impl Viewer {
                 return;
             }
             GalleryAction::Move(key) => {
-                if !gallery.selected_ids().is_empty()
-                    && let Some(destination) = self.config.move_keys.get(&key)
-                {
-                    if self.album.is_archive() {
-                        self.notice = Some("ZIP archives are read-only".to_owned());
-                    } else {
-                        self.move_prompt = Some(MovePrompt {
-                            destination: destination.clone(),
-                            shown_at: None,
-                        });
-                    }
+                if gallery.selected_ids().is_empty() {
+                    self.notice = Some("No images selected  ·  Space to select".to_owned());
+                } else if self.album.is_archive() {
+                    self.notice = Some("ZIP archives are read-only".to_owned());
+                } else if let Some(destination) = self.config.move_keys.get(&key) {
+                    self.move_prompt = Some(MovePrompt {
+                        destination: destination.clone(),
+                        ids: gallery.selected_ids().clone(),
+                        hidden: gallery.hidden_count(),
+                        shown_at: None,
+                    });
+                } else {
+                    self.notice = Some(format!("No move destination configured for Alt+{key}"));
                 }
                 return;
             }
@@ -764,13 +770,10 @@ impl Viewer {
                 painter.rect_filled(cell, 3., Color32::from_rgba_unmultiplied(40, 160, 90, 55));
                 let badge = cell.left_top() + vec2(13., 13.);
                 painter.circle_filled(badge, 10., Color32::from_rgb(30, 130, 75));
-                painter.text(
-                    badge,
-                    Align2::CENTER_CENTER,
-                    "✓",
-                    FontId::proportional(16.),
-                    Color32::WHITE,
-                );
+                let stroke = egui::Stroke::new(2., Color32::WHITE);
+                let middle = badge + vec2(-1., 4.);
+                painter.line_segment([badge + vec2(-5., 0.), middle], stroke);
+                painter.line_segment([middle, badge + vec2(5., -4.)], stroke);
             }
             if index == gallery.focused {
                 painter.rect_stroke(
@@ -861,13 +864,19 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
         } else {
-            let mut status = format!(
-                "Selected: {} ({} hidden)  ·  Gallery  ·  {} / {}",
-                gallery.selected_ids().len(),
-                gallery.hidden_count(),
+            let mut status = String::new();
+            if !gallery.selected_ids().is_empty() {
+                status.push_str(&format!("Selected: {}", gallery.selected_ids().len()));
+                if gallery.hidden_count() > 0 {
+                    status.push_str(&format!(" ({} hidden)", gallery.hidden_count()));
+                }
+                status.push_str("  ·  ");
+            }
+            status.push_str(&format!(
+                "Gallery  ·  {} / {}",
                 if len == 0 { 0 } else { gallery.focused + 1 },
                 len,
-            );
+            ));
             if len != total {
                 status.push_str(&format!(" of {total}"));
             }
@@ -1331,7 +1340,7 @@ mod tests {
     fn gallery_selection_round_trip_and_batch_confirmation() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let sorted = tempfile::tempdir()?;
-        for name in ["1.png", "2.png", "3.png"] {
+        for name in ["1.png", "2.png", "3.png", "4.png", "5.png"] {
             std::fs::write(folder.path().join(name), [])?;
         }
         let ctx = Context::default();
@@ -1341,17 +1350,18 @@ mod tests {
         viewer.enter_gallery(&ctx);
         viewer.gallery_key(GalleryAction::Move('1'), &ctx);
         assert!(viewer.move_prompt.is_none());
+        assert!(viewer.notice.as_deref().unwrap().contains("Space"));
         viewer.gallery_key(GalleryAction::ToggleSelection, &ctx);
         viewer.gallery_key(GalleryAction::Open, &ctx);
         viewer.album.select(2);
         viewer.enter_gallery(&ctx);
         let gallery = viewer.gallery.as_ref().unwrap();
-        assert_eq!(gallery.current(3), Some(2));
+        assert_eq!(gallery.current(5), Some(2));
         assert!(gallery.selected_ids().contains(&viewer.album.pages()[0].id));
         viewer.gallery_key(GalleryAction::ToggleSelection, &ctx);
         viewer.gallery_key(GalleryAction::Move('1'), &ctx);
         assert!(viewer.move_prompt.is_some());
-        assert_eq!(viewer.album.pages().len(), 3);
+        assert_eq!(viewer.album.pages().len(), 5);
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             viewer.show_move_prompt(ui.ctx());
         });
@@ -1367,16 +1377,22 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| viewer.show_move_prompt(ui.ctx()));
         assert!(viewer.move_prompt.is_none());
-        assert_eq!(viewer.album.pages().len(), 3);
+        assert_eq!(viewer.album.pages().len(), 5);
         assert_eq!(viewer.gallery.as_ref().unwrap().selected_ids().len(), 2);
-        viewer.move_selection(sorted.path(), &ctx);
-        assert_eq!(viewer.album.pages().len(), 1);
+        viewer.gallery_key(GalleryAction::Move('2'), &ctx);
+        assert!(viewer.notice.as_deref().unwrap().contains("Alt+2"));
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        let prompt = viewer.move_prompt.take().unwrap();
+        viewer.gallery.as_mut().unwrap().clear_selection();
+        viewer.move_selection(prompt, &ctx);
+        assert_eq!(viewer.album.pages().len(), 3);
+        assert_eq!(viewer.gallery.as_ref().unwrap().current(3), Some(1));
         assert!(viewer.gallery.as_ref().unwrap().selected_ids().is_empty());
         assert!(sorted.path().join("1.png").exists());
         assert!(sorted.path().join("3.png").exists());
         viewer.gallery_key(GalleryAction::Undo, &ctx);
-        assert_eq!(viewer.album.pages().len(), 3);
-        for name in ["1.png", "2.png", "3.png"] {
+        assert_eq!(viewer.album.pages().len(), 5);
+        for name in ["1.png", "2.png", "3.png", "4.png", "5.png"] {
             assert!(folder.path().join(name).exists());
         }
         Ok(())

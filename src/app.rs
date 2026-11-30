@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io,
     ops::Range,
@@ -974,6 +975,146 @@ impl Viewer {
         }
     }
 
+    fn help_sections(&self) -> Vec<HelpSection> {
+        let gallery = self.gallery.as_ref();
+        let preview = gallery.is_some_and(|gallery| gallery.preview);
+        let mut sections = Vec::new();
+        if gallery.is_some() {
+            let mut navigation = HelpSection::new(
+                "Navigation",
+                &[
+                    ("h / l", "Move focus left / right"),
+                    ("j / k", "Move focus down / up"),
+                    ("gg / G", "First / last image"),
+                    ("Ctrl+D / Ctrl+U", "Move half a screen down / up"),
+                    ("Enter", "Open focused image in viewer"),
+                    (
+                        "p",
+                        if preview {
+                            "Close preview"
+                        } else {
+                            "Open preview"
+                        },
+                    ),
+                ],
+            );
+            if !preview {
+                navigation
+                    .rows
+                    .push(("Mouse wheel".into(), "Scroll thumbnails".into()));
+            }
+            sections.push(navigation);
+            sections.push(HelpSection::new("Display and filter", &[
+                ("+ / -", "Increase / decrease thumbnail size"),
+                ("n", "Toggle thumbnail file names"),
+                ("r", "Toggle image resolutions"),
+                ("s", "Cycle album order / name ascending / name descending"),
+                ("/", "Filter by file name (live, case-insensitive); Enter keeps, Esc restores previous filter"),
+            ]));
+            let mut selection = HelpSection::new(
+                "Selection",
+                &[
+                    ("Space", "Toggle focused image and set range anchor"),
+                    (
+                        "Shift+Space",
+                        "Add range from anchor to focus in display order; if anchor is absent or hidden, select focus",
+                    ),
+                    ("Ctrl+A", "Add all shown images"),
+                    (
+                        "Ctrl+Shift+A",
+                        "Clear all selections (including hidden images) and range anchor",
+                    ),
+                ],
+            );
+            selection.note = Some("Selection survives sorting, filtering and opening the viewer.");
+            sections.push(selection);
+        } else {
+            let mut navigation = HelpSection::new(
+                "Navigation",
+                &[
+                    ("h / k", "Previous page or spread"),
+                    ("j / l", "Next page or spread"),
+                    ("gg / G", "First / last image"),
+                    ("Ctrl+O / Ctrl+I", "Older / newer jump"),
+                    ("Enter", "Open thumbnail gallery"),
+                ],
+            );
+            navigation.rows.insert(
+                3,
+                (
+                    "Ctrl+F / Ctrl+B".into(),
+                    format!("Forward / back {} pages", self.config.full_page_jump).into(),
+                ),
+            );
+            navigation.rows.insert(
+                4,
+                (
+                    "Ctrl+D / Ctrl+U".into(),
+                    format!("Forward / back {} pages", self.config.half_page_jump).into(),
+                ),
+            );
+            sections.push(navigation);
+            sections.push(HelpSection::new(
+                "Open and display",
+                &[
+                    ("o / O", "Open image or archive / open folder"),
+                    ("v", "Toggle spread"),
+                    ("r", "Reverse reading direction"),
+                    ("Tab", "Select the other page in a spread"),
+                    ("[ / ]", "Shift spread back / forward one page"),
+                    ("s", "Toggle slideshow"),
+                    ("t", "Toggle always on top"),
+                    ("f", "Toggle fullscreen"),
+                ],
+            ));
+        }
+        let keys = self
+            .config
+            .move_keys
+            .keys()
+            .map(|&key| {
+                if gallery.is_some() {
+                    if key.is_ascii_uppercase() {
+                        format!("Alt+Shift+{key}")
+                    } else {
+                        format!("Alt+{key}")
+                    }
+                } else {
+                    key.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut moves = HelpSection::new("Move and undo", &[("u", "Undo last move or batch")]);
+        if self.album.is_archive() {
+            moves.note = Some("Archives are read-only.");
+        } else if keys.is_empty() {
+            moves.note = Some("No move destinations configured.");
+        } else {
+            moves.rows.insert(0, (keys.into(), if gallery.is_some() {
+                "Move selected images, including hidden ones; confirm with Move images (Tab, Enter) or cancel (Esc)"
+            } else {
+                "Move the active image"
+            }.into()));
+        }
+        sections.push(moves);
+        if gallery.is_some() {
+            sections.push(HelpSection::new(
+                "Return",
+                &[(
+                    "Esc",
+                    "Close preview, clear filter, clear selection, then return to viewer",
+                )],
+            ));
+        } else {
+            sections.push(HelpSection::new(
+                "Exit",
+                &[("Esc", "Exit fullscreen or stop slideshow"), ("q", "Quit")],
+            ));
+        }
+        sections
+    }
+
     fn paint_help(&self, ui: &mut egui::Ui, canvas: Rect) {
         let gallery = self.gallery.as_ref();
         let preview = gallery.is_some_and(|gallery| gallery.preview);
@@ -983,132 +1124,78 @@ impl Viewer {
             pos2(canvas.center().x - width / 2., canvas.top() + margin),
             vec2(width, (canvas.height() - 2. * margin).max(0.)),
         );
+        let padding = margin.min(12.);
         ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
             ui.set_clip_rect(bounds);
-            ui.set_width(width);
             *ui.visuals_mut() = egui::Visuals::dark();
-            ui.heading(match (gallery.is_some(), preview) {
-                (_, true) => "Preview shortcuts",
-                (true, false) => "Gallery shortcuts",
-                _ => "Viewer shortcuts",
-            });
-            ui.label("Close help: ? / F1 / Esc");
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("shortcut_panel")
-                .auto_shrink([false, false])
+            egui::Frame::new()
+                .fill(Color32::from_gray(28))
+                .corner_radius(6.)
+                .inner_margin(padding)
                 .show(ui, |ui| {
-                    if gallery.is_some() {
-                        let mut navigation = vec![
-                            ("h / l", "Move focus left / right"),
-                            ("j / k", "Move focus down / up"),
-                            ("gg / G", "First / last image"),
-                            ("Ctrl+D / Ctrl+U", "Move half a screen down / up"),
-                            ("Enter", "Open focused image in viewer"),
-                            ("p", if preview { "Close preview" } else { "Open preview" }),
-                        ];
-                        if !preview {
-                            navigation.push(("Mouse wheel", "Scroll thumbnails"));
-                        }
-                        shortcut_section(ui, "Navigation", &navigation);
-                        shortcut_section(ui, "Display and filter", &[
-                            ("+ / -", "Increase / decrease thumbnail size"),
-                            ("n", "Toggle thumbnail file names"),
-                            ("r", "Toggle image resolutions"),
-                            ("s", "Cycle album order / name ascending / name descending"),
-                            ("/", "Filter by file name (live, case-insensitive); Enter keeps, Esc restores previous filter"),
-                        ]);
-                        shortcut_section(ui, "Selection", &[
-                            ("Space", "Toggle focused image and set range anchor"),
-                            ("Shift+Space", "Add range from anchor to focus in display order; if anchor is absent or hidden, select focus"),
-                            ("Ctrl+A", "Add all shown images"),
-                            ("Ctrl+Shift+A", "Clear all selections (including hidden images) and range anchor"),
-                        ]);
-                        ui.label("Selection survives sorting, filtering and opening the viewer.");
-                    } else {
-                        let full = format!("Forward / back {} pages", self.config.full_page_jump);
-                        let half = format!("Forward / back {} pages", self.config.half_page_jump);
-                        shortcut_section(ui, "Navigation", &[
-                            ("h / k", "Previous page or spread"),
-                            ("j / l", "Next page or spread"),
-                            ("gg / G", "First / last image"),
-                            ("Ctrl+F / Ctrl+B", &full),
-                            ("Ctrl+D / Ctrl+U", &half),
-                            ("Ctrl+O / Ctrl+I", "Older / newer jump"),
-                            ("Enter", "Open thumbnail gallery"),
-                        ]);
-                        shortcut_section(ui, "Open and display", &[
-                            ("o / O", "Open image or archive / open folder"),
-                            ("v", "Toggle spread"),
-                            ("r", "Reverse reading direction"),
-                            ("Tab", "Select the other page in a spread"),
-                            ("[ / ]", "Shift spread back / forward one page"),
-                            ("s", "Toggle slideshow"),
-                            ("t", "Toggle always on top"),
-                            ("f", "Toggle fullscreen"),
-                        ]);
-                    }
-                    let keys = self.config.move_keys.keys().map(|&key| {
-                        if gallery.is_some() {
-                            if key.is_ascii_uppercase() {
-                                format!("Alt+Shift+{key}")
-                            } else {
-                                format!("Alt+{key}")
+                    ui.set_width((width - 2. * padding).max(0.));
+                    ui.heading(match (gallery.is_some(), preview) {
+                        (_, true) => "Preview shortcuts",
+                        (true, false) => "Gallery shortcuts",
+                        _ => "Viewer shortcuts",
+                    });
+                    ui.label("Close help: ? / F1 / Esc");
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("shortcut_panel")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for section in self.help_sections() {
+                                shortcut_section(ui, &section);
                             }
-                        } else {
-                            key.to_string()
-                        }
-                    }).collect::<Vec<_>>().join(", ");
-                    let mut moves = vec![("u", "Undo last move or batch")];
-                    if !self.album.is_archive() && !keys.is_empty() {
-                        moves.insert(0, (&keys, if gallery.is_some() {
-                            "Move selected images, including hidden ones; confirm with Move images (Tab, Enter) or cancel (Esc)"
-                        } else {
-                            "Move the active image"
-                        }));
-                    }
-                    shortcut_section(ui, "Move and undo", &moves);
-                    if self.album.is_archive() {
-                        ui.label("Archives are read-only.");
-                    } else if keys.is_empty() {
-                        ui.label("No move destinations configured.");
-                    }
-                    if gallery.is_some() {
-                        shortcut_section(ui, "Return", &[
-                            ("Esc", "Close preview, clear filter, clear selection, then return to viewer"),
-                        ]);
-                    } else {
-                        shortcut_section(ui, "Exit", &[
-                            ("Esc", "Exit fullscreen or stop slideshow"),
-                            ("q", "Quit"),
-                        ]);
-                    }
+                        });
                 });
         });
     }
 }
 
-fn shortcut_section(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
+struct HelpSection {
+    heading: &'static str,
+    rows: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+    note: Option<&'static str>,
+}
+
+impl HelpSection {
+    fn new(heading: &'static str, rows: &[(&'static str, &'static str)]) -> Self {
+        Self {
+            heading,
+            rows: rows
+                .iter()
+                .map(|&(key, description)| (key.into(), description.into()))
+                .collect(),
+            note: None,
+        }
+    }
+}
+
+fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
     ui.add_space(10.);
     ui.label(
-        egui::RichText::new(heading)
+        egui::RichText::new(section.heading)
             .strong()
             .color(Color32::LIGHT_BLUE),
     );
     ui.add_space(3.);
     let width = ui.available_width();
     let key_width = (width * 0.38).min(200.);
-    egui::Grid::new(heading)
+    egui::Grid::new(section.heading)
         .num_columns(2)
         .spacing(vec2(12., 5.))
         .show(ui, |ui| {
-            for &(key, description) in rows {
+            for (key, description) in &section.rows {
                 ui.allocate_ui_with_layout(
                     vec2(key_width, 0.),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(key_width);
-                        ui.add(egui::Label::new(egui::RichText::new(key).monospace()).wrap());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(key.as_ref()).monospace()).wrap(),
+                        );
                     },
                 );
                 let description_width = (width - key_width - 12.).max(1.);
@@ -1117,12 +1204,15 @@ fn shortcut_section(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(description_width);
-                        ui.add(egui::Label::new(description).wrap());
+                        ui.add(egui::Label::new(description.as_ref()).wrap());
                     },
                 );
                 ui.end_row();
             }
         });
+    if let Some(note) = section.note {
+        ui.label(note);
+    }
 }
 
 impl eframe::App for Viewer {

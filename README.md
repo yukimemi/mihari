@@ -38,7 +38,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
 
-The gallery uses the same album, including archive pages. Use `j` / `k` to move down / up, `l` / `m` to move right / left, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused image (the blue outline). Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same image.
+The gallery uses the same album, including archive pages. Use `h` / `l` to move left / right, `j` / `k` to move down / up, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused image (the blue outline). Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same image.
 
 Gallery display, search and sort shortcuts:
 
@@ -61,6 +61,8 @@ Sorting and filtering only change the gallery's display; the album order is unto
 Gallery moves require an explicit selection, even for one file. The confirmation lists the destination and the total and hidden selection counts; Cancel is the default. Tab to **Move images** and press Enter, or click it, to confirm. Archives cannot be moved. A failed move leaves that image selected; successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer still move only the active image.
 
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps focus visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
+
+Press `?` or `F1` for the scrollable shortcut panel for the current viewer, gallery, or preview. Press `?`, `F1`, or `Esc` to dismiss it. Gallery move keys use `Alt` with configured lowercase letters or digits, and `Alt+Shift` with uppercase letters; `m` remains available as a move destination, while `h` is reserved for navigation.
 
 The gallery prioritizes visible thumbnails, then nearby rows. Only a bounded number of background jobs run at once; scrolling or leaving the gallery discards obsolete requests. Thumbnails are cached by source and effective pixel size, including across launches. The disk cache is stored under the platform's user cache directory (`mihari`). Source size and modification time are used to detect changes; edits that preserve both cannot be detected. Reopen an archive if it is replaced while open.
 

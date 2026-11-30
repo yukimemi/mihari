@@ -108,7 +108,7 @@ impl GalleryAction {
             (Key::J, false) => Self::Down,
             (Key::K, false) => Self::Up,
             (Key::L, false) => Self::Right,
-            (Key::M, false) => Self::Left,
+            (Key::H, false) => Self::Left,
             (Key::G, false) if !repeat => Self::FirstPrefix,
             (Key::G, true) => Self::Last,
             (Key::Plus, _) | (Key::Equals, true) => Self::Larger,
@@ -545,8 +545,28 @@ mod tests {
             repeat,
             modifiers,
         };
+        for (key, action) in [
+            (Key::H, Some(Left)),
+            (Key::M, None),
+            (Key::J, Some(Down)),
+            (Key::K, Some(Up)),
+            (Key::L, Some(Right)),
+            (Key::ArrowLeft, None),
+        ] {
+            for repeat in [false, true] {
+                assert_eq!(
+                    GalleryAction::from_event(&event(key, Modifiers::NONE, repeat)),
+                    action
+                );
+            }
+        }
+        for modifiers in [Modifiers::SHIFT, Modifiers::CTRL] {
+            assert_eq!(
+                GalleryAction::from_event(&event(Key::H, modifiers, false)),
+                None
+            );
+        }
         let m = event(Key::M, Modifiers::NONE, false);
-        assert_eq!(GalleryAction::from_event(&m), Some(Left));
         assert!(matches!(
             crate::input::Action::from_event(&m),
             Some((crate::input::Action::Move('m'), false))
@@ -622,6 +642,8 @@ mod tests {
             (Key::A, ctrl_shift, ClearSelection),
             (Key::U, Modifiers::NONE, Undo),
             (Key::M, Modifiers::ALT, Move('m')),
+            (Key::H, Modifiers::ALT, Move('h')),
+            (Key::H, alt_shift, Move('H')),
             (Key::J, alt_shift, Move('J')),
             (Key::Num1, Modifiers::ALT, Move('1')),
         ] {

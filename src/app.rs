@@ -82,30 +82,12 @@ pub(crate) struct Viewer {
     help: bool,
     next_archive: Option<NextArchivePrompt>,
     move_prompt: Option<MovePrompt>,
-    sort_help: String,
-    jump_help: [String; 2],
     notice: Option<String>,
     status: String,
 }
 
 impl Viewer {
     pub(crate) fn new(ctx: Context, album: Album, config: Config) -> io::Result<Self> {
-        let sort_help = if config.move_keys.is_empty() {
-            "No sort keys configured  /  u  undo".to_owned()
-        } else {
-            let keys: Vec<_> = config.move_keys.keys().map(char::to_string).collect();
-            format!("{}  move selected  /  u  undo", keys.join(", "))
-        };
-        let jump_help = [
-            format!(
-                "Ctrl-f / Ctrl-b  forward / back {} pages",
-                config.full_page_jump
-            ),
-            format!(
-                "Ctrl-d / Ctrl-u  forward / back {} pages",
-                config.half_page_jump
-            ),
-        ];
         let thumbnail_size = crate::config::saved_size(config.thumbnail_size);
         let mut viewer = Self {
             album,
@@ -127,8 +109,6 @@ impl Viewer {
             thumbnail_size,
             next_archive: None,
             move_prompt: None,
-            sort_help,
-            jump_help,
             notice: None,
             status: String::new(),
         };
@@ -908,7 +888,7 @@ impl Viewer {
         if self.help {
             let painter = ui.painter_at(canvas);
             painter.rect_filled(canvas, 0., BACKGROUND);
-            self.paint_help(&painter, canvas);
+            self.paint_help(ui, canvas);
         }
     }
 
@@ -951,10 +931,6 @@ impl Viewer {
 
     fn paint_canvas(&self, painter: &Painter, canvas: Rect, pages: &[Page]) {
         painter.rect_filled(canvas, 0., BACKGROUND);
-        if self.help {
-            self.paint_help(painter, canvas);
-            return;
-        }
         match pages {
             [] => centered(
                 painter,
@@ -998,52 +974,155 @@ impl Viewer {
         }
     }
 
-    fn paint_help(&self, painter: &Painter, canvas: Rect) {
-        let gallery_lines = [
-            "j / k  down / up    l / m  right / left    gg / G  first / last",
-            "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
-            "p  toggle preview    Enter  open focused",
-            "n  file names    r  resolutions    s  sort (album / name ↑ / name ↓)",
-            "/  filter by file name (Enter keep, Esc cancel)",
-            "Space  toggle    Shift+Space  add range",
-            "Ctrl+A  select shown    Ctrl+Shift+A  clear all",
-            "Selections survive sort, filter and viewer round trips",
-            "Alt+move key  move all selected (including hidden), confirm first",
-            "u  undo last move batch    Archives are read-only",
-            "Esc  close preview, clear filter, clear selection, return",
-            "Mouse wheel  scroll (gallery only)",
-            "? / F1 / Esc  close help",
-        ];
-        let viewer_lines = [
-            "h / k  previous    j / l  next    gg / G  first / last",
-            &self.jump_help[0],
-            &self.jump_help[1],
-            "Ctrl-o / Ctrl-i  older / newer jump",
-            "o  open image / archive    O  open folder",
-            "v  spread    r  reading direction    Tab  select page",
-            "[ / ]  shift spread back / forward by one page",
-            "Enter  gallery",
-            &self.sort_help,
-            "s  slideshow    t  always on top    f  fullscreen",
-            "? / F1 / Esc  close help    q  quit",
-        ];
-        let lines: &[&str] = if self.gallery.is_some() {
-            &gallery_lines
-        } else {
-            &viewer_lines
-        };
-        let height = 21.;
-        let start = canvas.center().y - height * (lines.len() - 1) as f32 / 2.;
-        for (index, &line) in lines.iter().enumerate() {
-            painter.text(
-                pos2(canvas.center().x, start + index as f32 * height),
-                Align2::CENTER_CENTER,
-                line,
-                FontId::proportional(14.),
-                TEXT,
-            );
-        }
+    fn paint_help(&self, ui: &mut egui::Ui, canvas: Rect) {
+        let gallery = self.gallery.as_ref();
+        let preview = gallery.is_some_and(|gallery| gallery.preview);
+        let margin = 16_f32.min(canvas.width() / 8.).min(canvas.height() / 8.);
+        let width = (canvas.width() - 2. * margin).min(680.);
+        let bounds = Rect::from_min_size(
+            pos2(canvas.center().x - width / 2., canvas.top() + margin),
+            vec2(width, (canvas.height() - 2. * margin).max(0.)),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+            ui.set_clip_rect(bounds);
+            ui.set_width(width);
+            *ui.visuals_mut() = egui::Visuals::dark();
+            ui.heading(match (gallery.is_some(), preview) {
+                (_, true) => "Preview shortcuts",
+                (true, false) => "Gallery shortcuts",
+                _ => "Viewer shortcuts",
+            });
+            ui.label("Close help: ? / F1 / Esc");
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("shortcut_panel")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if gallery.is_some() {
+                        let mut navigation = vec![
+                            ("h / l", "Move focus left / right"),
+                            ("j / k", "Move focus down / up"),
+                            ("gg / G", "First / last image"),
+                            ("Ctrl+D / Ctrl+U", "Move half a screen down / up"),
+                            ("Enter", "Open focused image in viewer"),
+                            ("p", if preview { "Close preview" } else { "Open preview" }),
+                        ];
+                        if !preview {
+                            navigation.push(("Mouse wheel", "Scroll thumbnails"));
+                        }
+                        shortcut_section(ui, "Navigation", &navigation);
+                        shortcut_section(ui, "Display and filter", &[
+                            ("+ / -", "Increase / decrease thumbnail size"),
+                            ("n", "Toggle thumbnail file names"),
+                            ("r", "Toggle image resolutions"),
+                            ("s", "Cycle album order / name ascending / name descending"),
+                            ("/", "Filter by file name (live, case-insensitive); Enter keeps, Esc restores previous filter"),
+                        ]);
+                        shortcut_section(ui, "Selection", &[
+                            ("Space", "Toggle focused image and set range anchor"),
+                            ("Shift+Space", "Add range from anchor to focus in display order; if anchor is absent or hidden, select focus"),
+                            ("Ctrl+A", "Add all shown images"),
+                            ("Ctrl+Shift+A", "Clear all selections (including hidden images) and range anchor"),
+                        ]);
+                        ui.label("Selection survives sorting, filtering and opening the viewer.");
+                    } else {
+                        let full = format!("Forward / back {} pages", self.config.full_page_jump);
+                        let half = format!("Forward / back {} pages", self.config.half_page_jump);
+                        shortcut_section(ui, "Navigation", &[
+                            ("h / k", "Previous page or spread"),
+                            ("j / l", "Next page or spread"),
+                            ("gg / G", "First / last image"),
+                            ("Ctrl+F / Ctrl+B", &full),
+                            ("Ctrl+D / Ctrl+U", &half),
+                            ("Ctrl+O / Ctrl+I", "Older / newer jump"),
+                            ("Enter", "Open thumbnail gallery"),
+                        ]);
+                        shortcut_section(ui, "Open and display", &[
+                            ("o / O", "Open image or archive / open folder"),
+                            ("v", "Toggle spread"),
+                            ("r", "Reverse reading direction"),
+                            ("Tab", "Select the other page in a spread"),
+                            ("[ / ]", "Shift spread back / forward one page"),
+                            ("s", "Toggle slideshow"),
+                            ("t", "Toggle always on top"),
+                            ("f", "Toggle fullscreen"),
+                        ]);
+                    }
+                    let keys = self.config.move_keys.keys().map(|&key| {
+                        if gallery.is_some() {
+                            if key.is_ascii_uppercase() {
+                                format!("Alt+Shift+{key}")
+                            } else {
+                                format!("Alt+{key}")
+                            }
+                        } else {
+                            key.to_string()
+                        }
+                    }).collect::<Vec<_>>().join(", ");
+                    let mut moves = vec![("u", "Undo last move or batch")];
+                    if !self.album.is_archive() && !keys.is_empty() {
+                        moves.insert(0, (&keys, if gallery.is_some() {
+                            "Move selected images, including hidden ones; confirm with Move images (Tab, Enter) or cancel (Esc)"
+                        } else {
+                            "Move the active image"
+                        }));
+                    }
+                    shortcut_section(ui, "Move and undo", &moves);
+                    if self.album.is_archive() {
+                        ui.label("Archives are read-only.");
+                    } else if keys.is_empty() {
+                        ui.label("No move destinations configured.");
+                    }
+                    if gallery.is_some() {
+                        shortcut_section(ui, "Return", &[
+                            ("Esc", "Close preview, clear filter, clear selection, then return to viewer"),
+                        ]);
+                    } else {
+                        shortcut_section(ui, "Exit", &[
+                            ("Esc", "Exit fullscreen or stop slideshow"),
+                            ("q", "Quit"),
+                        ]);
+                    }
+                });
+        });
     }
+}
+
+fn shortcut_section(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
+    ui.add_space(10.);
+    ui.label(
+        egui::RichText::new(heading)
+            .strong()
+            .color(Color32::LIGHT_BLUE),
+    );
+    ui.add_space(3.);
+    let width = ui.available_width();
+    let key_width = (width * 0.38).min(200.);
+    egui::Grid::new(heading)
+        .num_columns(2)
+        .spacing(vec2(12., 5.))
+        .show(ui, |ui| {
+            for &(key, description) in rows {
+                ui.allocate_ui_with_layout(
+                    vec2(key_width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(key_width);
+                        ui.add(egui::Label::new(egui::RichText::new(key).monospace()).wrap());
+                    },
+                );
+                let description_width = (width - key_width - 12.).max(1.);
+                ui.allocate_ui_with_layout(
+                    vec2(description_width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(description_width);
+                        ui.add(egui::Label::new(description).wrap());
+                    },
+                );
+                ui.end_row();
+            }
+        });
 }
 
 impl eframe::App for Viewer {
@@ -1092,11 +1171,16 @@ impl eframe::App for Viewer {
             return;
         }
         let visible = self.visible();
-        self.paint_canvas(
-            &ui.painter_at(canvas),
-            canvas,
-            &self.album.pages()[visible.start..visible.end],
-        );
+        if self.help {
+            ui.painter_at(canvas).rect_filled(canvas, 0., BACKGROUND);
+            self.paint_help(ui, canvas);
+        } else {
+            self.paint_canvas(
+                &ui.painter_at(canvas),
+                canvas,
+                &self.album.pages()[visible.start..visible.end],
+            );
+        }
         let painter = ui.painter_at(footer);
         painter.rect_filled(footer, 0., Color32::from_gray(29));
         let font = FontId::proportional(13.);

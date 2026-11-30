@@ -1,4 +1,4 @@
-use crate::album::Page;
+use crate::album::{Page, compare_names};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SortMode {
@@ -74,11 +74,10 @@ impl View {
             self.names = pages.iter().map(name).collect();
         }
         if self.sort != SortMode::Album && self.sorted_mode != Some(self.sort) {
-            let names = &self.names;
             let descending = self.sort == SortMode::NameDesc;
             self.sorted = (0..pages.len()).collect();
             self.sorted.sort_by(|&a, &b| {
-                let order = natord::compare_ignore_case(&names[a], &names[b]);
+                let order = compare_names(&pages[a].path, &pages[b].path);
                 let order = if descending { order.reverse() } else { order };
                 order.then_with(|| a.cmp(&b))
             });
@@ -121,20 +120,20 @@ pub(crate) mod tests {
 
     #[test]
     fn natural_sort_breaks_ties_by_album_index() {
-        let pages = pages(&["a10.png", "A2.png", "a2.PNG", "a1.png"]);
+        let pages = pages(&["a10.png", "a2.PNG", "A2.png", "a1.png", "other/A2.png"]);
         let mut view = View {
             sort: SortMode::NameAsc,
             ..View::default()
         };
         view.rebuild(&pages);
-        assert_eq!(view.order(), Some(&[3, 1, 2, 0][..]));
+        assert_eq!(view.order(), Some(&[3, 2, 4, 1, 0][..]));
         view.sort = SortMode::NameDesc;
         view.rebuild(&pages);
-        assert_eq!(view.order(), Some(&[0, 1, 2, 3][..]));
+        assert_eq!(view.order(), Some(&[0, 1, 2, 4, 3][..]));
         view.sort = SortMode::Album;
         view.rebuild(&pages);
         assert_eq!(view.order(), None);
-        assert_eq!(view.len(pages.len()), 4);
+        assert_eq!(view.len(pages.len()), 5);
     }
 
     #[test]

@@ -456,6 +456,25 @@ mod tests {
             GalleryAction::from_event(&event(Key::Escape, Modifiers::NONE, false)),
             Some(Back)
         );
+        for (key, action) in [
+            (Key::N, ToggleName),
+            (Key::R, ToggleResolution),
+            (Key::S, CycleSort),
+            (Key::Slash, Search),
+        ] {
+            assert_eq!(
+                GalleryAction::from_event(&event(key, Modifiers::NONE, false)),
+                Some(action)
+            );
+            assert_eq!(
+                GalleryAction::from_event(&event(key, Modifiers::NONE, true)),
+                None
+            );
+        }
+        assert_eq!(
+            GalleryAction::from_event(&event(Key::Slash, Modifiers::SHIFT, false)),
+            Some(Help)
+        );
     }
 
     #[test]

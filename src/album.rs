@@ -431,7 +431,7 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
         })
 }
 
-fn compare_names(a: &Path, b: &Path) -> Ordering {
+pub(crate) fn compare_names(a: &Path, b: &Path) -> Ordering {
     let a = a.file_name().unwrap();
     let b = b.file_name().unwrap();
     natord::compare_ignore_case(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))

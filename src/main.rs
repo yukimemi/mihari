@@ -4,6 +4,8 @@ mod config;
 mod gallery;
 mod input;
 mod loader;
+mod thumb_disk;
+mod thumbnail;
 mod update;
 
 use std::{path::PathBuf, process::ExitCode};

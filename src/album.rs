@@ -20,6 +20,7 @@ pub(crate) struct Page {
     pub(crate) path: PathBuf,
 }
 
+#[derive(Clone)]
 pub(crate) enum PageSource {
     File(PathBuf),
     Archive { archive: Arc<Archive>, index: usize },
@@ -27,10 +28,20 @@ pub(crate) enum PageSource {
 
 pub(crate) struct Archive {
     path: PathBuf,
+    stamp: crate::thumb_disk::MetadataIdentity,
     zip: Mutex<ZipArchive<BufReader<File>>>,
 }
 
 impl Archive {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_current(&self) -> io::Result<bool> {
+        let metadata = fs::metadata(&self.path)?;
+        Ok(self.stamp == crate::thumb_disk::metadata_identity(&metadata)?)
+    }
+
     pub(crate) fn read_entry(&self, index: usize) -> io::Result<Vec<u8>> {
         let mut zip = self
             .zip
@@ -94,7 +105,10 @@ impl Album {
     }
 
     fn open_archive(path: PathBuf) -> io::Result<Self> {
-        let zip = ZipArchive::new(BufReader::new(File::open(&path)?))?;
+        let file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        let stamp = crate::thumb_disk::metadata_identity(&metadata)?;
+        let zip = ZipArchive::new(BufReader::new(file))?;
         let mut pages = Vec::new();
         for index in 0..zip.len() {
             let entry = zip.by_index_data(index)?;
@@ -129,6 +143,7 @@ impl Album {
             pages,
             archive: Some(Arc::new(Archive {
                 path,
+                stamp,
                 zip: Mutex::new(zip),
             })),
             ..Self::default()

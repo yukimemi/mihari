@@ -16,6 +16,8 @@ mihari
 
 An explicit folder, image, or archive takes precedence over the startup folders in the configuration. Opening an image starts on that image and scans its containing folder. With no path, Mihari opens the configured `folders` as one album, in the order listed. With no configured folders, it opens an empty window; use `o` or `O` to open an album. To build from a checkout, use `cargo install --path . --locked`.
 
+On Windows 11 24H2 (build 26100) or later, opening `mihari.exe` from Explorer or a shortcut does not allocate a console. Running it from a terminal still uses that terminal, including CLI exit codes and redirected streams. Older Windows versions ignore the console allocation policy and may open a console alongside the viewer.
+
 Images are sorted naturally within each directory (`page2` before `page10`). With recursion enabled, each directory's images come before its subdirectories, which are visited in natural order. Directory links are not followed, and overlapping roots do not repeat images. `--recurse` (`-r`) and `--no-recurse` override the configuration. The effective setting also applies to folders opened from the window.
 
 Open a `.zip` or `.cbz` directly or with `o`. Each archive is a separate read-only album: images in nested directories are included and sorted naturally by their full path inside the archive. Pages are loaded on demand without extracting them to disk, and move shortcuts do not modify the archive. Stored and Deflate-compressed ZIP entries are supported; encrypted archives and RAR files are not. Folder scans still include only loose images.
@@ -84,7 +86,7 @@ Closing the viewer cancels pending update requests without starting the 24-hour 
 
 Automatic updates use GitHub release archives for both Cargo and direct installs and never rebuild from source. On Linux, Mihari keeps the current executable if the downloaded binary cannot run on the host. Automatic updates skip Cargo build outputs, including explicit-target builds and custom `--target-dir` directories with Cargo's build metadata.
 
-To check or update on demand, run these commands. On Windows, use PowerShell so you can see the result:
+To check or update on demand, run these commands from a terminal:
 
 ```powershell
 mihari --check-update

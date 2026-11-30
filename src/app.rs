@@ -400,8 +400,7 @@ impl Viewer {
             match pages.iter().position(|page| page.id == id) {
                 Some(selected) if selected != active => Gallery::new(active, gallery.size),
                 selected => {
-                    let selected = selected
-                        .unwrap_or_else(|| gallery.selected.min(pages.len().saturating_sub(1)));
+                    let selected = selected.unwrap_or(active);
                     gallery.restore(selected);
                     gallery
                 }
@@ -893,12 +892,13 @@ mod tests {
         viewer.gallery_key(GalleryAction::Open, &ctx);
         let sorted = tempfile::tempdir()?;
         viewer.album.move_active(sorted.path())?;
+        viewer.album.select(5);
         viewer.enter_gallery(&ctx);
         let gallery = viewer.gallery.as_mut().unwrap();
         let layout = Layout::new(456., 448., 224, 19);
         gallery.sync(&layout);
-        assert_eq!(gallery.selected, 12);
-        assert!(layout.visible(gallery.top).contains(&12));
+        assert_eq!(gallery.selected, 5);
+        assert!(layout.visible(gallery.top).contains(&5));
 
         viewer.gallery_key(GalleryAction::Open, &ctx);
         viewer.album.select(0);

@@ -13,7 +13,8 @@ use eframe::egui::{
 use crate::{
     album::{ARCHIVE_EXTENSIONS, Album, EXTENSIONS, Page},
     config::{Config, Direction},
-    gallery::{Gallery, GalleryAction, Layout},
+    dimensions::DimensionLoader,
+    gallery::{Gallery, GalleryAction, Layout, SearchKey},
     input::Action,
     loader::Loader,
     thumbnail::ThumbnailLoader,
@@ -21,6 +22,27 @@ use crate::{
 
 const BACKGROUND: Color32 = Color32::from_gray(18);
 const TEXT: Color32 = Color32::from_gray(216);
+const LABEL_LINE: f32 = 16.;
+
+fn label_height(name: bool, resolution: bool) -> f32 {
+    LABEL_LINE * (usize::from(name) + usize::from(resolution)) as f32
+}
+
+fn resolution_text(dims: &DimensionLoader, id: usize) -> String {
+    match dims.get(id) {
+        Some(Some([width, height])) => format!("{width}×{height}"),
+        Some(None) => "?".to_owned(),
+        None => "…".to_owned(),
+    }
+}
+
+fn file_name(page: &Page) -> String {
+    page.path
+        .file_name()
+        .unwrap_or(page.path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
 
 struct Slideshow {
     deadline: Option<Instant>,
@@ -36,6 +58,9 @@ pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
     thumbs: ThumbnailLoader,
+    dims: DimensionLoader,
+    show_name: bool,
+    show_resolution: bool,
     config: Config,
     spread: bool,
     direction: Direction,
@@ -77,6 +102,9 @@ impl Viewer {
             album,
             loader: Loader::new(ctx.clone())?,
             thumbs: ThumbnailLoader::new(ctx.clone())?,
+            dims: DimensionLoader::new(ctx.clone())?,
+            show_name: false,
+            show_resolution: false,
             spread: config.spread,
             direction: config.direction,
             config,
@@ -184,6 +212,7 @@ impl Viewer {
         self.saved_gallery = None;
         self.loader.clear();
         self.thumbs.clear();
+        self.dims.clear();
         Ok(())
     }
 
@@ -394,23 +423,34 @@ impl Viewer {
 
     fn enter_gallery(&mut self, ctx: &Context) {
         self.stop_slideshow(ctx);
-        self.gallery = Some(if let Some((id, mut gallery)) = self.saved_gallery.take() {
-            let pages = self.album.pages();
-            let active = self.album.active();
-            match pages.iter().position(|page| page.id == id) {
-                Some(selected) if selected != active => Gallery::new(active, gallery.size),
+        let active = self.album.active();
+        let (mut gallery, target) = if let Some((id, mut gallery)) = self.saved_gallery.take() {
+            match self.album.pages().iter().position(|page| page.id == id) {
+                Some(selected) if selected != active => {
+                    let mut fresh = Gallery::new(active, gallery.size);
+                    fresh.view = std::mem::take(&mut gallery.view);
+                    (fresh, active)
+                }
                 selected => {
                     let selected = selected.unwrap_or(active);
                     gallery.restore(selected);
-                    gallery
+                    (gallery, selected)
                 }
             }
         } else {
-            Gallery::new(self.album.active(), self.thumbnail_size)
-        });
+            (Gallery::new(active, self.thumbnail_size), active)
+        };
+        // Pages may have moved while the gallery was closed: never reuse old indices.
+        gallery.rebase(self.album.pages(), target);
+        self.gallery = Some(gallery);
+    }
+
+    fn label_height(&self) -> f32 {
+        label_height(self.show_name, self.show_resolution)
     }
 
     fn gallery_key(&mut self, action: GalleryAction, ctx: &Context) {
+        let label = self.label_height();
         let Some(gallery) = &mut self.gallery else {
             return;
         };
@@ -425,30 +465,71 @@ impl Viewer {
             return;
         }
         self.notice = None;
-        if action == GalleryAction::Back && gallery.preview {
-            gallery.preview = false;
-            return;
-        }
-        if matches!(action, GalleryAction::Open | GalleryAction::Back) {
-            let mut gallery = self.gallery.take().unwrap();
-            if action == GalleryAction::Open
-                && let Some(id) = self.album.pages().get(gallery.selected).map(|page| page.id)
-            {
-                self.album.select(gallery.selected);
-                gallery.restore(gallery.selected);
-                self.saved_gallery = Some((id, gallery));
+        let pages = self.album.pages();
+        let total = pages.len();
+        match action {
+            GalleryAction::Back if gallery.preview => {
+                gallery.preview = false;
+                return;
             }
-            self.g_pending = false;
-            self.thumbs.clear();
-            self.refresh_status(ctx);
-            return;
+            GalleryAction::Back if !gallery.view.query.is_empty() => {
+                gallery.view.query.clear();
+                gallery.refresh(pages);
+                return;
+            }
+            GalleryAction::Open if gallery.current(total).is_none() => return,
+            GalleryAction::Open | GalleryAction::Back => {
+                let mut gallery = self.gallery.take().unwrap();
+                if action == GalleryAction::Open
+                    && let Some(index) = gallery.current(total)
+                {
+                    let id = pages[index].id;
+                    self.album.select(index);
+                    gallery.restore(gallery.selected);
+                    self.saved_gallery = Some((id, gallery));
+                }
+                self.g_pending = false;
+                self.thumbs.clear();
+                self.dims.clear();
+                self.refresh_status(ctx);
+                return;
+            }
+            GalleryAction::ToggleName => {
+                self.show_name = !self.show_name;
+                return;
+            }
+            GalleryAction::ToggleResolution => {
+                self.show_resolution = !self.show_resolution;
+                return;
+            }
+            GalleryAction::CycleSort => {
+                gallery.view.sort = gallery.view.sort.next();
+                gallery.refresh(pages);
+                return;
+            }
+            GalleryAction::Search => {
+                gallery.begin_search();
+                // Remove only the text event generated by the search shortcut.
+                ctx.input_mut(|input| {
+                    if let Some(index) = input
+                        .events
+                        .iter()
+                        .position(|event| matches!(event, egui::Event::Text(text) if text == "/"))
+                    {
+                        input.events.remove(index);
+                    }
+                });
+                return;
+            }
+            _ => {}
         }
         let rect = ctx.content_rect();
-        let layout = Layout::new(
+        let layout = Layout::with_label(
             rect.width(),
             (rect.height() - 26.).max(0.),
             gallery.size,
-            self.album.pages().len(),
+            gallery.view.len(total),
+            label,
         );
         gallery.apply(action, &layout);
         if gallery.size != self.thumbnail_size {
@@ -460,47 +541,82 @@ impl Viewer {
         }
     }
 
+    fn search_key(&mut self, key: SearchKey) {
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        match key {
+            SearchKey::Commit => gallery.commit_search(),
+            SearchKey::Cancel => gallery.cancel_search(self.album.pages()),
+        }
+    }
+
     fn update_preview(&mut self, ctx: &Context) {
         let gallery = self.gallery.as_ref().unwrap();
-        if gallery.preview {
-            self.loader
-                .update_single(ctx, &self.album, gallery.selected);
+        if gallery.preview
+            && let Some(index) = gallery.current(self.album.pages().len())
+        {
+            self.loader.update_single(ctx, &self.album, index);
         } else {
             self.loader.update(ctx, &self.album, 0..0, 0);
         }
     }
 
-    fn paint_gallery(&mut self, ui: &egui::Ui, canvas: Rect, footer: Rect) {
+    fn paint_gallery(&mut self, ui: &mut egui::Ui, canvas: Rect, footer: Rect) {
+        let label = self.label_height();
         let gallery = self.gallery.as_mut().unwrap();
         let pages = self.album.pages();
-        let layout = Layout::new(canvas.width(), canvas.height(), gallery.size, pages.len());
+        let total = pages.len();
+        let len = gallery.view.len(total);
+        let layout = Layout::with_label(canvas.width(), canvas.height(), gallery.size, len, label);
         gallery.sync(&layout);
         if !self.help && !gallery.preview {
             gallery.scroll_by(-ui.input(|input| input.smooth_scroll_delta.y), &layout);
         }
         let visible = layout.visible(gallery.top);
         let retained = layout.overscan(gallery.top);
-        self.thumbs.update_range(
+        self.thumbs.update_order(
             ui.ctx(),
             &self.album,
-            visible,
+            gallery.view.order(),
+            visible.clone(),
             retained.clone(),
             gallery.size,
         );
+        let album_index = |index: usize| gallery.view.album_index(index, total).unwrap();
+        if self.show_resolution {
+            self.dims.request(
+                &self.album,
+                visible
+                    .clone()
+                    .chain(retained.clone().filter(|index| !visible.contains(index)))
+                    .map(album_index),
+            );
+        }
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0., BACKGROUND);
-        if pages.is_empty() {
+        if total == 0 {
             centered(&painter, canvas, "No images  ·  Esc to return");
+        } else if len == 0 {
+            centered(
+                &painter,
+                canvas,
+                &format!(
+                    "No matches for \"{}\"  ·  Esc to clear filter",
+                    gallery.view.query.trim()
+                ),
+            );
         }
         let left = canvas.center().x
             - (layout.columns as f32 * layout.pitch - (layout.pitch - layout.cell)) / 2.;
         for index in retained {
             let row = index / layout.columns;
             let column = index % layout.columns;
+            let page = &pages[album_index(index)];
             let cell = Rect::from_min_size(
                 pos2(
                     left + column as f32 * layout.pitch,
-                    canvas.top() + (row as f32 - gallery.top as f32) * layout.pitch,
+                    canvas.top() + (row as f32 - gallery.top as f32) * layout.row_pitch,
                 ),
                 vec2(layout.cell, layout.cell),
             );
@@ -508,7 +624,7 @@ impl Viewer {
             Self::paint_page(
                 &painter,
                 cell.shrink(3_f32.min(layout.cell / 4.)),
-                self.thumbs.get(pages[index].id),
+                self.thumbs.get(page.id),
             );
             if index == gallery.selected {
                 painter.rect_stroke(
@@ -518,9 +634,29 @@ impl Viewer {
                     egui::StrokeKind::Inside,
                 );
             }
+            let mut lines = Vec::new();
+            if self.show_name {
+                lines.push(file_name(page));
+            }
+            if self.show_resolution {
+                lines.push(resolution_text(&self.dims, page.id));
+            }
+            for (line, text) in lines.into_iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    pos2(cell.left(), cell.bottom() + LABEL_LINE * line as f32),
+                    vec2(layout.cell, LABEL_LINE),
+                );
+                painter.with_clip_rect(rect).text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    FontId::proportional(12.),
+                    TEXT,
+                );
+            }
         }
         if gallery.preview
-            && let Some(page) = pages.get(gallery.selected)
+            && let Some(page) = gallery.current(total).map(|index| &pages[index])
         {
             painter.rect_filled(canvas, 0., Color32::from_black_alpha(210));
             let popup = Rect::from_center_size(canvas.center(), canvas.size() * 0.9);
@@ -535,41 +671,75 @@ impl Viewer {
                 .get(page.id)
                 .or_else(|| self.thumbs.get(page.id).filter(|result| result.is_ok()));
             Self::paint_page(&painter, bounds, image);
+            let mut text = format!("{}  ·  {} / {}", file_name(page), gallery.selected + 1, len);
+            if self.show_resolution {
+                text.push_str("  ·  ");
+                text.push_str(&resolution_text(&self.dims, page.id));
+            }
             painter.with_clip_rect(popup).text(
                 pos2(popup.center().x, popup.bottom() - label_height / 2.),
                 Align2::CENTER_CENTER,
-                format!(
-                    "{}  ·  {} / {}",
-                    page.path
-                        .file_name()
-                        .unwrap_or(page.path.as_os_str())
-                        .to_string_lossy(),
-                    gallery.selected + 1,
-                    pages.len()
-                ),
+                text,
                 FontId::proportional(14.),
                 TEXT,
             );
         }
         let painter = ui.painter_at(footer);
         painter.rect_filled(footer, 0., Color32::from_gray(29));
-        let status = format!(
-            "Gallery  ·  {} / {}  ·  {} px  ·  p preview / Enter open / Esc back / ? help",
-            if pages.is_empty() {
-                0
-            } else {
-                gallery.selected + 1
-            },
-            pages.len(),
-            gallery.size
-        );
-        painter.text(
-            pos2(footer.left() + 9., footer.center().y),
-            Align2::LEFT_CENTER,
-            self.notice.as_deref().unwrap_or(&status),
-            FontId::proportional(13.),
-            TEXT,
-        );
+        if gallery.is_searching() {
+            let prefix = painter.text(
+                pos2(footer.left() + 9., footer.center().y),
+                Align2::LEFT_CENTER,
+                "/",
+                FontId::proportional(13.),
+                TEXT,
+            );
+            let field =
+                Rect::from_min_max(pos2(prefix.right() + 6., footer.top() + 2.), footer.max);
+            let id = egui::Id::new("mihari-gallery-search");
+            let key = ui.input(|input| input.events.iter().find_map(SearchKey::from_event));
+            ui.memory_mut(|memory| memory.request_focus(id));
+            let response = ui.put(
+                field,
+                egui::TextEdit::singleline(&mut gallery.view.query)
+                    .id(id)
+                    .hint_text("filename  ·  Enter keep / Esc cancel")
+                    .frame(egui::Frame::NONE),
+            );
+            if response.changed() {
+                gallery.refresh(pages);
+            }
+            if let Some(key) = key {
+                response.surrender_focus();
+                self.search_key(key);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let mut status = format!(
+                "Gallery  ·  {} / {}",
+                if len == 0 { 0 } else { gallery.selected + 1 },
+                len,
+            );
+            if len != total {
+                status.push_str(&format!(" of {total}"));
+            }
+            status.push_str(&format!(
+                "  ·  {} px  ·  sort: {}",
+                gallery.size,
+                gallery.view.sort.label()
+            ));
+            if !gallery.view.query.is_empty() {
+                status.push_str(&format!("  ·  filter: \"{}\"", gallery.view.query.trim()));
+            }
+            status.push_str("  ·  / search / n name / r size / s sort / Enter open / ? help");
+            painter.text(
+                pos2(footer.left() + 9., footer.center().y),
+                Align2::LEFT_CENTER,
+                self.notice.as_deref().unwrap_or(&status),
+                FontId::proportional(13.),
+                TEXT,
+            );
+        }
         if self.help {
             let painter = ui.painter_at(canvas);
             painter.rect_filled(canvas, 0., BACKGROUND);
@@ -667,7 +837,10 @@ impl Viewer {
         let gallery_lines = [
             "j / k  down / up    l / m  right / left    gg / G  first / last",
             "Ctrl+d / Ctrl+u  half page    + / -  thumbnail size",
-            "p  toggle preview    Enter  open selected    Esc  close preview / return",
+            "p  toggle preview    Enter  open selected",
+            "n  file names    r  resolutions    s  sort (album / name ↑ / name ↓)",
+            "/  filter by file name (Enter keep, Esc cancel)",
+            "Esc  close preview, then clear filter, then return",
             "Mouse wheel  scroll (gallery only)",
             "? / F1 / Esc  close help",
         ];
@@ -709,7 +882,10 @@ impl eframe::App for Viewer {
         if self.next_archive.is_none() {
             let events = ctx.input(|input| input.events.clone());
             for event in &events {
-                if self.gallery.is_some() {
+                // Let TextEdit process this frame's input before committing or cancelling.
+                if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
+                    break;
+                } else if self.gallery.is_some() {
                     if let Some(action) = GalleryAction::from_event(event) {
                         self.gallery_key(action, ctx);
                     }
@@ -952,6 +1128,91 @@ mod tests {
         viewer.gallery_key(GalleryAction::Open, &ctx);
         assert_eq!(viewer.album.active(), 2);
         assert!(viewer.loader.get(ids[2]).unwrap().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn open_selects_the_page_shown_under_sort_and_filter() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png", "x10.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::CycleSort, &ctx);
+        viewer.gallery_key(GalleryAction::CycleSort, &ctx);
+        // Name descending: x10, 3, 2, 1. The selection stays on 1.png.
+        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 3);
+        viewer.gallery_key(GalleryAction::Left, &ctx);
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        assert_eq!(viewer.album.active(), 1);
+        viewer.enter_gallery(&ctx);
+        assert_eq!(viewer.gallery.as_ref().unwrap().selected, 2);
+
+        viewer.gallery_key(GalleryAction::Search, &ctx);
+        viewer.gallery.as_mut().unwrap().view.query = "nothing".to_owned();
+        viewer
+            .gallery
+            .as_mut()
+            .unwrap()
+            .refresh(viewer.album.pages());
+        viewer.search_key(SearchKey::Commit);
+        viewer.gallery_key(GalleryAction::Open, &ctx);
+        assert!(viewer.gallery.is_some());
+        assert_eq!(viewer.album.active(), 1);
+        viewer.gallery_key(GalleryAction::Back, &ctx);
+        let gallery = viewer.gallery.as_ref().unwrap();
+        assert!(gallery.view.query.is_empty());
+        assert_eq!(gallery.current(4), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn search_keeps_text_in_the_shortcut_and_confirmation_frame() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["alpha.png", "beta.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.enter_gallery(&ctx);
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Text("/".into()),
+                egui::Event::Text("beta".into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            viewer.gallery_key(GalleryAction::Search, ui.ctx());
+            let rect = ui.max_rect();
+            let bottom = rect.bottom() - 26.;
+            viewer.paint_gallery(
+                ui,
+                Rect::from_min_max(rect.min, pos2(rect.right(), bottom)),
+                Rect::from_min_max(pos2(rect.left(), bottom), rect.max),
+            );
+        });
+        let gallery = viewer.gallery.as_ref().unwrap();
+        assert!(!gallery.is_searching());
+        assert_eq!(gallery.view.query, "beta");
+        assert_eq!(gallery.current(2), Some(1));
         Ok(())
     }
 }

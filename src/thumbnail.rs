@@ -489,10 +489,24 @@ impl ThumbnailLoader {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn update_range(
         &mut self,
         ctx: &egui::Context,
         album: &Album,
+        visible: Range<usize>,
+        retained: Range<usize>,
+        limit: usize,
+    ) {
+        self.update_order(ctx, album, None, visible, retained, limit);
+    }
+
+    /// `order` maps display indices to album indices (`None` is the identity).
+    pub(crate) fn update_order(
+        &mut self,
+        ctx: &egui::Context,
+        album: &Album,
+        order: Option<&[usize]>,
         visible: Range<usize>,
         retained: Range<usize>,
         limit: usize,
@@ -535,7 +549,7 @@ impl ThumbnailLoader {
             .take(capacity)
             .enumerate()
         {
-            let page = &album.pages()[index];
+            let page = &album.pages()[order.map_or(index, |order| order[index])];
             let source = album.source(page);
             let entry = self.by_id.entry(page.id).or_insert_with(|| PageKey {
                 key: Arc::new(SourceKey::new(&source, side)),
@@ -688,6 +702,45 @@ fn priority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_gallery_loads_only_mapped_pages() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for i in 0..4 {
+            std::fs::write(
+                folder.path().join(format!("{i}.ppm")),
+                b"P6\n1 1\n255\n\x80\x80\x80",
+            )?;
+        }
+        let album = Album::open(folder.path(), false)?;
+        let ctx = egui::Context::default();
+        let work = Arc::new(Work::default());
+        assert!(
+            work.disk
+                .set(Mutex::new(DiskCache::open(None, 0, 0)))
+                .is_ok()
+        );
+        let mut loader = ThumbnailLoader::with_work(ctx.clone(), work)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let order = [3, 1];
+        loop {
+            loader.update_order(&ctx, &album, Some(&order), 0..2, 0..2, 96);
+            assert!(loader.get(album.pages()[0].id).is_none());
+            assert!(loader.get(album.pages()[2].id).is_none());
+            if order
+                .iter()
+                .all(|&i| matches!(loader.get(album.pages()[i].id), Some(Ok(_))))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "filtered thumbnails did not load"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
 
     #[test]
     fn decoder_panic_becomes_error_and_next_decode_succeeds() {

@@ -1,7 +1,9 @@
 mod album;
 mod app;
 mod config;
+mod dimensions;
 mod gallery;
+mod gallery_view;
 mod input;
 mod loader;
 mod thumb_disk;

@@ -1,0 +1,22 @@
+# Repo-owned magi settings: only the verification and merge facts about Mihari.
+# Roster, roles and prompts stay in the machine layer.
+#
+# `cargo make check` = editorconfig-check + fmt-check + clippy + test. It is
+# split across `e2e` (test) and `gate` (the rest) so tests run only once.
+
+[vars]
+# Shared build cache for the verification commands. Override per machine with
+# MAGI_CACHE.
+cache = "{{ env.MAGI_CACHE | default(value='/tmp') }}"
+
+[verify]
+pre_gate = ["cargo fmt --all"]
+e2e = ["CARGO_TARGET_DIR={{ vars.cache }}/mihari-target cargo make test"]
+gate = [
+    "cargo make editorconfig-check",
+    "cargo make fmt-check",
+    "CARGO_TARGET_DIR={{ vars.cache }}/mihari-target cargo make clippy",
+]
+
+[merge]
+base = "main"

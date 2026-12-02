@@ -1276,11 +1276,7 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let mut changed = false;
-        if let Some(message) = self.desktop.poll()
-            && self.notice.as_deref().is_some_and(|notice| {
-                matches!(notice, "Working…" | "Image action still in progress")
-            })
-        {
+        while let Some(message) = self.desktop.poll() {
             self.notice = Some(message);
         }
         if self.next_archive.is_none() && self.move_prompt.is_none() {

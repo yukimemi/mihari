@@ -12,34 +12,15 @@ use eframe::egui::Context;
 use crate::{album::PageSource, input::ImageAction, loader::decode_original};
 
 pub(crate) struct Desktop {
-    jobs: Sender<(ImageAction, PageSource, bool)>,
-    results: Receiver<String>,
-    busy: bool,
+    clipboard: Worker,
+    folder: Worker,
 }
 
 impl Desktop {
     pub(crate) fn new(ctx: Context) -> io::Result<Self> {
-        let (jobs, requests) = mpsc::channel();
-        let (finished, results) = mpsc::channel();
-        thread::Builder::new()
-            .name("desktop-actions".into())
-            .spawn(move || {
-                let mut clipboard = None;
-                while let Ok((action, source, jpeg_xl)) = requests.recv() {
-                    let message = match perform(action, source, jpeg_xl, &mut clipboard) {
-                        Ok(message) => message.to_owned(),
-                        Err(error) => format!("Image action failed: {error}"),
-                    };
-                    if finished.send(message).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            })?;
         Ok(Self {
-            jobs,
-            results,
-            busy: false,
+            clipboard: Worker::new(ctx.clone(), "clipboard-actions")?,
+            folder: Worker::new(ctx, "file-manager-actions")?,
         })
     }
 
@@ -49,6 +30,49 @@ impl Desktop {
         source: PageSource,
         jpeg_xl: bool,
     ) -> String {
+        let worker = match action {
+            ImageAction::RevealFolder => &mut self.folder,
+            _ => &mut self.clipboard,
+        };
+        worker.submit(action, source, jpeg_xl)
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        self.clipboard.poll().or_else(|| self.folder.poll())
+    }
+}
+
+struct Worker {
+    jobs: Sender<(ImageAction, PageSource, bool)>,
+    results: Receiver<String>,
+    busy: bool,
+}
+
+impl Worker {
+    fn new(ctx: Context, name: &str) -> io::Result<Self> {
+        let (jobs, requests) = mpsc::channel();
+        let (finished, results) = mpsc::channel();
+        thread::Builder::new().name(name.into()).spawn(move || {
+            let mut clipboard = None;
+            while let Ok((action, source, jpeg_xl)) = requests.recv() {
+                let message = match perform(action, source, jpeg_xl, &mut clipboard) {
+                    Ok(message) => message.to_owned(),
+                    Err(error) => format!("Image action failed: {error}"),
+                };
+                if finished.send(message).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        })?;
+        Ok(Self {
+            jobs,
+            results,
+            busy: false,
+        })
+    }
+
+    fn submit(&mut self, action: ImageAction, source: PageSource, jpeg_xl: bool) -> String {
         if self.busy {
             return "Image action still in progress".into();
         }
@@ -59,7 +83,7 @@ impl Desktop {
         "Working…".into()
     }
 
-    pub(crate) fn poll(&mut self) -> Option<String> {
+    fn poll(&mut self) -> Option<String> {
         if !self.busy {
             return None;
         }
@@ -176,6 +200,50 @@ mod tests {
                 Path::new(r"\\server\share\画像.png")
             );
         }
+    }
+
+    #[test]
+    fn pending_folder_does_not_block_clipboard() {
+        let (jobs, requests) = mpsc::channel();
+        let (finished, results) = mpsc::channel();
+        let mut desktop = Desktop {
+            clipboard: Worker::new(Context::default(), "test-clipboard").unwrap(),
+            folder: Worker {
+                jobs,
+                results,
+                busy: false,
+            },
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let source = PageSource::File(directory.path().join("missing.png"));
+        assert_eq!(
+            desktop.submit(ImageAction::RevealFolder, source.clone(), false),
+            "Working…"
+        );
+        let (action, _, _) = requests.try_recv().unwrap();
+        assert!(matches!(action, ImageAction::RevealFolder));
+        assert_eq!(
+            desktop.submit(ImageAction::CopyImage, source.clone(), false),
+            "Working…"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let message = loop {
+            if let Some(message) = desktop.poll() {
+                break message;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Clipboard worker timed out"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(message.starts_with("Image action failed:"));
+        assert_eq!(
+            desktop.submit(ImageAction::RevealFolder, source, false),
+            "Image action still in progress"
+        );
+        finished.send("Opened containing folder".into()).unwrap();
+        assert_eq!(desktop.poll().as_deref(), Some("Opened containing folder"));
     }
 
     #[test]

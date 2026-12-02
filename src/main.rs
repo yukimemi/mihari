@@ -1,6 +1,7 @@
 mod album;
 mod app;
 mod config;
+mod desktop;
 mod dimensions;
 mod gallery;
 mod gallery_view;

@@ -35,10 +35,13 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `v`, `r` | Toggle spreads, reverse reading direction |
 | `[`, `]` | Shift the current spread back or forward by one page |
 | `Tab` | Select the other page in a spread (the footer shows the selected side) |
+| `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | Copy original-resolution image data, copy its local path, open its containing folder |
 | A key from `[move]`, `u` | Move the selected image, undo the last move |
 | `s`, `t` | Toggle slideshow, toggle always-on-top |
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
+
+Image actions target the selected page in a spread or the focused image in the gallery preview. On macOS, Command also works in place of Ctrl for these three shortcuts. Archive pages can be copied as image data, but have no local image path or containing folder. Results and failures appear in the footer.
 
 The gallery uses the same album, including archive pages. Use `h` / `l` to move left / right, `j` / `k` to move down / up, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused image (the blue outline). Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same image.
 
@@ -57,6 +60,7 @@ Gallery display, search and sort shortcuts:
 | `Alt+` configured move key | Move the selected images (including hidden ones) after confirmation |
 | `u` | Undo the last move or batch |
 | `Esc` | Close preview, clear filter, clear selection, then return to the viewer |
+| `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | In preview: copy image data, copy local path, open containing folder |
 
 Sorting and filtering only change the gallery's display; the album order is untouched. Focus stays on the same image while it is shown; if filtered out, the nearest following image (then the nearest preceding one) receives focus. With no matches, movement, `Enter` and `p` do nothing until the filter changes. Selected files retain their selection across sorts, filters, reflow and viewer round trips. The green check badge marks selected cells; the footer shows the total selected count and how many are hidden by the filter. Opening another album clears selection.
 

@@ -1,5 +1,106 @@
 use eframe::egui::{Event, Key};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageAction {
+    CopyImage,
+    CopyPath,
+    RevealFolder,
+}
+
+impl ImageAction {
+    pub(crate) fn from_event(event: &Event) -> Option<Self> {
+        match event {
+            Event::Copy => Some(Self::CopyImage),
+            Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if !modifiers.alt && !modifiers.shift && (modifiers.ctrl != modifiers.mac_cmd) => {
+                match key {
+                    Key::C => Some(Self::CopyImage),
+                    Key::P => Some(Self::CopyPath),
+                    Key::E => Some(Self::RevealFolder),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+// The platform may emit both Copy and Key for the same shortcut. Prefer the
+// key event when present, including when it represents a held key.
+pub(crate) fn has_copy_key(events: &[Event]) -> bool {
+    events.iter().any(|event| {
+        matches!(event,
+            Event::Key { key: Key::C, pressed: true, modifiers, .. }
+                if modifiers.ctrl || modifiers.mac_cmd
+        )
+    })
+}
+
+#[cfg(test)]
+mod image_action_tests {
+    use super::*;
+    use eframe::egui::Modifiers;
+
+    #[test]
+    fn image_shortcuts() {
+        for modifier in [Modifiers::CTRL, Modifiers::MAC_CMD] {
+            for (key, expected) in [
+                (Key::C, ImageAction::CopyImage),
+                (Key::P, ImageAction::CopyPath),
+                (Key::E, ImageAction::RevealFolder),
+            ] {
+                let event = |modifiers, repeat| Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    physical_key: None,
+                };
+                assert_eq!(
+                    ImageAction::from_event(&event(modifier, false)),
+                    Some(expected)
+                );
+                assert!(ImageAction::from_event(&event(modifier, true)).is_none());
+                assert!(ImageAction::from_event(&event(Modifiers::NONE, false)).is_none());
+                assert!(
+                    ImageAction::from_event(&event(
+                        Modifiers {
+                            shift: true,
+                            ..modifier
+                        },
+                        false
+                    ))
+                    .is_none()
+                );
+                assert!(
+                    ImageAction::from_event(&event(
+                        Modifiers {
+                            alt: true,
+                            ..modifier
+                        },
+                        false
+                    ))
+                    .is_none()
+                );
+                assert_eq!(
+                    has_copy_key(&[Event::Copy, event(modifier, true)]),
+                    key == Key::C
+                );
+            }
+        }
+        assert_eq!(
+            ImageAction::from_event(&Event::Copy),
+            Some(ImageAction::CopyImage)
+        );
+        assert!(!has_copy_key(&[Event::Copy]));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     Previous,

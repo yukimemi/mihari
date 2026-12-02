@@ -232,21 +232,37 @@ pub(crate) fn decode_thumbnail(
     })
 }
 
+pub(crate) fn decode_original(
+    source: PageSource,
+    jpeg_xl: bool,
+) -> image::ImageResult<image::RgbaImage> {
+    let image = decode_source(source, jpeg_xl, None, false)?;
+    Limits::default().reserve(u64::from(image.width()) * u64::from(image.height()) * 4)?;
+    Ok(image.into_rgba8())
+}
+
 fn decode(job: Job) -> image::ImageResult<egui::ColorImage> {
-    match job.source {
-        PageSource::File(path) => decode_reader(
-            ImageReader::open(path)?,
-            job.jpeg_xl,
-            job.max_side,
-            job.thumbnail,
-        ),
+    let image = decode_source(job.source, job.jpeg_xl, Some(job.max_side), job.thumbnail)?;
+    Ok(color_image(image))
+}
+
+fn decode_source(
+    source: PageSource,
+    jpeg_xl: bool,
+    max_side: Option<u32>,
+    thumbnail: bool,
+) -> image::ImageResult<DynamicImage> {
+    match source {
+        PageSource::File(path) => {
+            decode_reader(ImageReader::open(path)?, jpeg_xl, max_side, thumbnail)
+        }
         PageSource::Archive { archive, index } => {
             let bytes = archive.read_entry(index)?;
             decode_reader(
                 ImageReader::new(Cursor::new(bytes)),
-                job.jpeg_xl,
-                job.max_side,
-                job.thumbnail,
+                jpeg_xl,
+                max_side,
+                thumbnail,
             )
         }
     }
@@ -255,9 +271,9 @@ fn decode(job: Job) -> image::ImageResult<egui::ColorImage> {
 fn decode_reader(
     reader: ImageReader<impl BufRead + Seek>,
     jpeg_xl: bool,
-    max_side: u32,
+    max_side: Option<u32>,
     thumbnail: bool,
-) -> image::ImageResult<egui::ColorImage> {
+) -> image::ImageResult<DynamicImage> {
     if jpeg_xl {
         // JPEG XL decoding already applies the codestream orientation.
         decode_image(
@@ -278,10 +294,10 @@ fn decode_reader(
 
 fn decode_image(
     mut decoder: impl ImageDecoder,
-    max_side: u32,
+    max_side: Option<u32>,
     apply_exif_orientation: bool,
     thumbnail: bool,
-) -> image::ImageResult<egui::ColorImage> {
+) -> image::ImageResult<DynamicImage> {
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(ImageError::Parameter(ParameterError::from_kind(
@@ -304,7 +320,9 @@ fn decode_image(
 
     // Both limits are invariant under rotation, so reduce the buffer before transforming it.
     let pixels = u64::from(width) * u64::from(height);
-    if width > max_side || height > max_side || pixels > MAX_TEXTURE_PIXELS {
+    if let Some(max_side) = max_side
+        && (width > max_side || height > max_side || pixels > MAX_TEXTURE_PIXELS)
+    {
         let scale = (f64::from(max_side) / f64::from(width.max(height)))
             .min((MAX_TEXTURE_PIXELS as f64 / pixels as f64).sqrt());
         let scaled = |side| (f64::from(side) * scale).floor().max(1.0) as u32;
@@ -313,16 +331,19 @@ fn decode_image(
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
+    Ok(image)
+}
 
+fn color_image(image: DynamicImage) -> egui::ColorImage {
     let size = [image.width() as usize, image.height() as usize];
-    Ok(match image {
+    match image {
         DynamicImage::ImageRgb8(buffer) => egui::ColorImage::from_rgb(size, buffer.as_raw()),
         DynamicImage::ImageRgba8(buffer) => {
             egui::ColorImage::from_rgba_unmultiplied(size, buffer.as_raw())
         }
         DynamicImage::ImageLuma8(buffer) => egui::ColorImage::from_gray(size, buffer.as_raw()),
         image => egui::ColorImage::from_rgba_unmultiplied(size, image.into_rgba8().as_raw()),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +357,19 @@ mod tests {
     // Little-endian TIFF with one Orientation tag (6, rotate 90° clockwise).
     const EXIF_ROTATE_90: &[u8] =
         b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+
+    #[test]
+    fn original_decode_preserves_dimensions_and_alpha() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("wide.png");
+        image::RgbaImage::from_pixel(4097, 2, image::Rgba([17, 32, 64, 100])).save(&path)?;
+        let original = decode_original(PageSource::File(path.clone()), false)?;
+        assert_eq!(original.dimensions(), (4097, 2));
+        assert_eq!(*original.get_pixel(4096, 1), image::Rgba([17, 32, 64, 100]));
+        let preview = decode_thumbnail(PageSource::File(path), false, 64)?;
+        assert_eq!(preview.size, [64, 1]);
+        Ok(())
+    }
 
     #[test]
     fn jpeg_xl_ignores_exif_orientation() -> image::ImageResult<()> {
@@ -353,8 +387,8 @@ mod tests {
             decoder.orientation()?,
             image::metadata::Orientation::Rotate90
         );
-        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), true, 4096, false)?;
-        assert_eq!(image.size, [12, 5]);
+        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), true, None, false)?;
+        assert_eq!((image.width(), image.height()), (12, 5));
         Ok(())
     }
 
@@ -371,8 +405,8 @@ mod tests {
         bytes.extend_from_slice(EXIF_ROTATE_90);
         bytes.extend_from_slice(&jpeg[2..]);
 
-        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), false, 4096, false)?;
-        assert_eq!(image.size, [5, 12]);
+        let image = decode_reader(ImageReader::new(Cursor::new(bytes)), false, None, false)?;
+        assert_eq!((image.width(), image.height()), (5, 12));
         Ok(())
     }
 

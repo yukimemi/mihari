@@ -15,9 +15,10 @@ use eframe::egui::{
 use crate::{
     album::{ARCHIVE_EXTENSIONS, Album, EXTENSIONS, Page},
     config::{Config, Direction},
+    desktop::Desktop,
     dimensions::DimensionLoader,
     gallery::{Gallery, GalleryAction, Layout, SearchKey},
-    input::Action,
+    input::{Action, ImageAction, has_copy_key},
     loader::Loader,
     thumbnail::ThumbnailLoader,
 };
@@ -68,6 +69,7 @@ pub(crate) struct Viewer {
     loader: Loader,
     thumbs: ThumbnailLoader,
     dims: DimensionLoader,
+    desktop: Desktop,
     show_name: bool,
     show_resolution: bool,
     config: Config,
@@ -95,6 +97,7 @@ impl Viewer {
             loader: Loader::new(ctx.clone())?,
             thumbs: ThumbnailLoader::new(ctx.clone())?,
             dims: DimensionLoader::new(ctx.clone())?,
+            desktop: Desktop::new(ctx.clone())?,
             show_name: false,
             show_resolution: false,
             spread: config.spread,
@@ -975,6 +978,37 @@ impl Viewer {
         }
     }
 
+    fn displayed_page(&self) -> Option<&Page> {
+        let index = match &self.gallery {
+            Some(gallery) if gallery.preview => gallery.current(self.album.pages().len())?,
+            Some(_) => return None,
+            None => self.album.active(),
+        };
+        self.album.pages().get(index)
+    }
+
+    fn image_action(&mut self, action: ImageAction) {
+        if self
+            .gallery
+            .as_ref()
+            .is_some_and(|gallery| !gallery.preview)
+        {
+            return;
+        }
+        self.g_pending = false;
+        self.notice = Some(match self.displayed_page() {
+            Some(page) => {
+                let source = self.album.source(page);
+                let jpeg_xl = page
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"));
+                self.desktop.submit(action, source, jpeg_xl)
+            }
+            None => "No image displayed".into(),
+        });
+    }
+
     fn help_sections(&self) -> Vec<HelpSection> {
         let gallery = self.gallery.as_ref();
         let preview = gallery.is_some_and(|gallery| gallery.preview);
@@ -1067,6 +1101,30 @@ impl Viewer {
                     ("f", "Toggle fullscreen"),
                 ],
             ));
+        }
+        if gallery.is_none() || preview {
+            let modifier = if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Ctrl"
+            };
+            let mut actions = HelpSection::new("Image actions", &[]);
+            actions.rows.extend([
+                (
+                    format!("{modifier}+C").into(),
+                    "Copy original-resolution image".into(),
+                ),
+                (
+                    format!("{modifier}+P").into(),
+                    "Copy local image path".into(),
+                ),
+                (
+                    format!("{modifier}+E").into(),
+                    "Open containing folder".into(),
+                ),
+            ]);
+            actions.note = Some("Archive images support image copy only.");
+            sections.push(actions);
         }
         let keys = self
             .config
@@ -1218,12 +1276,26 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let mut changed = false;
+        while let Some(message) = self.desktop.poll() {
+            self.notice = Some(message);
+        }
         if self.next_archive.is_none() && self.move_prompt.is_none() {
             let events = ctx.input(|input| input.events.clone());
+            let copy_key = has_copy_key(&events);
+            let mut copied = false;
             for event in &events {
                 // Let TextEdit process this frame's input before committing or cancelling.
                 if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
                     break;
+                }
+                if let Some(action) = ImageAction::from_event(event) {
+                    if !self.help
+                        && !(matches!(event, egui::Event::Copy) && copy_key)
+                        && !(action == ImageAction::CopyImage && copied)
+                    {
+                        self.image_action(action);
+                        copied |= action == ImageAction::CopyImage;
+                    }
                 } else if self.gallery.is_some() {
                     if let Some(action) = GalleryAction::from_event(event) {
                         self.gallery_key(action, ctx);
@@ -1346,6 +1418,29 @@ fn centered(painter: &Painter, rect: Rect, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_actions_target_selected_page_or_preview() -> anyhow::Result<()> {
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(ctx.clone(), Album::default(), Config::default())?;
+        viewer.image_action(ImageAction::CopyImage);
+        assert_eq!(viewer.notice.as_deref(), Some("No image displayed"));
+        let folder = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        viewer.album = Album::open(folder.path(), false)?;
+        viewer.spread = true;
+        viewer.album.select(1);
+        assert_eq!(file_name(viewer.displayed_page().unwrap()), "2.png");
+        viewer.enter_gallery(&ctx);
+        assert!(viewer.displayed_page().is_none());
+        viewer.gallery_key(GalleryAction::Preview, &ctx);
+        viewer.gallery_key(GalleryAction::Right, &ctx);
+        assert_eq!(file_name(viewer.displayed_page().unwrap()), "3.png");
+        assert_eq!(viewer.album.active(), 1);
+        Ok(())
+    }
 
     #[test]
     fn gallery_return_commits_only_on_enter() -> io::Result<()> {

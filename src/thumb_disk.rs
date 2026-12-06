@@ -177,7 +177,7 @@ impl DiskCache {
             return;
         };
         let size = entry_size(stamp, count);
-        if image.pixels.len() != count || size > self.max_bytes || self.max_entries == 0 {
+        if image.pixels().len() != count || size > self.max_bytes || self.max_entries == 0 {
             return;
         }
         if write_image(&path, stamp, side, width, height, image).is_err() {
@@ -366,7 +366,7 @@ fn write_image(
     let mut hash = StableHash::new();
     hash.write(&dimensions);
     let mut buffer = [0; 4096];
-    for pixels in image.pixels.chunks(buffer.len() / 4) {
+    for pixels in image.pixels().chunks(buffer.len() / 4) {
         let bytes = &mut buffer[..pixels.len() * 4];
         for (chunk, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
             *chunk = pixel.to_array();
@@ -563,7 +563,7 @@ mod tests {
         assert!(disk.get(&b, 96).is_none());
         assert!(disk.get(&c, 96).is_some());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-        let limit = entry_size(&c, image.pixels.len());
+        let limit = entry_size(&c, image.pixels().len());
         let mut disk = DiskCache::open(Some(root), limit, MAX_ENTRIES);
         assert!(disk.bytes <= limit);
         assert_eq!(disk.entries, 1);

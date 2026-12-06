@@ -232,7 +232,7 @@ impl Viewer {
             });
         });
         let name = prompt.path.file_name().unwrap_or(prompt.path.as_os_str());
-        let modal = egui::Modal::new(egui::Id::new("next_archive")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("next_archive")).show(ctx, |ui| {
             ui.set_max_width(320.);
             ui.heading("End of archive");
             ui.label("Open the next file?");
@@ -288,7 +288,7 @@ impl Viewer {
                 )
             });
         });
-        let modal = egui::Modal::new(egui::Id::new("move_selection")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("move_selection")).show(ctx, |ui| {
             ui.heading("Move selected images?");
             ui.label(format!(
                 "{} images ({} hidden by filter)",
@@ -833,7 +833,7 @@ impl Viewer {
             );
             let field =
                 Rect::from_min_max(pos2(prefix.right() + 6., footer.top() + 2.), footer.max);
-            let id = egui::Id::new("mihari-gallery-search");
+            let id = egui::Id::unique("mihari-gallery-search");
             let key = ui.input(|input| input.events.iter().find_map(SearchKey::from_event));
             ui.memory_mut(|memory| memory.request_focus(id));
             let response = ui.put(
@@ -960,7 +960,7 @@ impl Viewer {
     fn paint_page(painter: &Painter, bounds: Rect, image: CachedImage<'_>) {
         match image {
             Some(Ok(texture)) => {
-                let size = texture.size_vec2();
+                let size = texture.resolution_vec2();
                 let scale = (bounds.width() / size.x).min(bounds.height() / size.y);
                 let rect = Rect::from_center_size(bounds.center(), size * scale);
                 painter.image(
@@ -1389,8 +1389,8 @@ type CachedImage<'a> = Option<Result<&'a TextureHandle, &'a str>>;
 
 fn spread_rects(canvas: Rect, left: CachedImage<'_>, right: CachedImage<'_>) -> (Rect, Rect) {
     let (bounds, split) = if let (Some(Ok(left)), Some(Ok(right))) = (left, right) {
-        let left_size = left.size_vec2();
-        let right_size = right.size_vec2();
+        let left_size = left.resolution_vec2();
+        let right_size = right.resolution_vec2();
         let left_ratio = left_size.x / left_size.y;
         let ratio = left_ratio + right_size.x / right_size.y;
         let height = canvas.height().min(canvas.width() / ratio);
@@ -1556,7 +1556,7 @@ mod tests {
             assert!(viewer.loader.get(ids[0]).is_none());
             assert!(viewer.loader.get(ids[1]).is_none());
             if let Some(result) = viewer.loader.get(ids[2]) {
-                assert_eq!(result.unwrap().size(), [33, 7]);
+                assert_eq!(result.unwrap().resolution(), [33, 7]);
                 break;
             }
             assert!(Instant::now() < deadline, "preview did not finish");

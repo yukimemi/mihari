@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(original.dimensions(), (4097, 2));
         assert_eq!(*original.get_pixel(4096, 1), image::Rgba([17, 32, 64, 100]));
         let preview = decode_thumbnail(PageSource::File(path), false, 64)?;
-        assert_eq!(preview.size, [64, 1]);
+        assert_eq!(preview.resolution(), [64, 1]);
         Ok(())
     }
 
@@ -451,7 +451,7 @@ mod tests {
                 })?;
                 Ok((
                     page.path.file_name().unwrap().to_str().unwrap(),
-                    image.pixels[0],
+                    image.pixels()[0],
                 ))
             })
             .collect::<image::ImageResult<Vec<_>>>()?;

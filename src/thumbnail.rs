@@ -412,7 +412,7 @@ impl Cache {
                 return REVALIDATE_AFTER;
             }
             Decoded::Image(stamp, image) => {
-                let bytes = image.pixels.len() * std::mem::size_of::<egui::Color32>();
+                let bytes = std::mem::size_of_val(image.pixels());
                 let texture = ctx.load_texture(
                     "gallery-thumbnail",
                     egui::ImageData::Color(image),

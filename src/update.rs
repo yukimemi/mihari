@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread::JoinHandle,
     time::{Duration, SystemTime},
@@ -205,14 +205,7 @@ async fn install_available(
             file.write_all(&chunk)?;
         }
     }
-    let extract = self_update::Extract::from_source(&archive);
-    let suffix = std::env::consts::EXE_SUFFIX;
-    let mut binary = format!("mihari{suffix}");
-    if extract.extract_file(work.path(), &binary).is_err() {
-        binary = format!("mihari-{target}{suffix}");
-        extract.extract_file(work.path(), &binary)?;
-    }
-    let binary = work.path().join(binary);
+    let binary = extract_binary(&archive, work.path(), target)?;
     #[cfg(target_os = "linux")]
     verify_linux_binary(&binary).await?;
 
@@ -221,6 +214,17 @@ async fn install_available(
         replace_executable(exe, &binary)?;
     }
     Ok(())
+}
+
+fn extract_binary(archive: &Path, work: &Path, target: &str) -> Result<PathBuf> {
+    let extract = self_update::Extract::from_source(archive);
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let mut binary = format!("mihari{suffix}");
+    if extract.extract_file(work, &binary).is_err() {
+        binary = format!("mihari-{target}{suffix}");
+        extract.extract_file(work, &binary)?;
+    }
+    Ok(work.join(binary))
 }
 
 #[cfg(target_os = "linux")]
@@ -355,6 +359,33 @@ fn pause_in_private_console() {
 #[cfg(test)]
 mod tests {
     use super::{Path, is_cargo_build_output, replace_executable};
+
+    #[test]
+    fn extracts_current_and_legacy_release_archive_names() -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let target = self_update::get_target();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        for name in [
+            format!("mihari{suffix}"),
+            format!("mihari-{target}{suffix}"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let archive = temp.path().join("release.zip");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive)?);
+            zip.start_file(
+                &name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )?;
+            zip.write_all(b"released binary")?;
+            zip.finish()?;
+            let binary = super::extract_binary(&archive, temp.path(), target)?;
+            assert_eq!(binary, temp.path().join(name));
+            assert_eq!(std::fs::read(binary)?, b"released binary");
+        }
+        Ok(())
+    }
 
     #[test]
     fn automatic_updates_skip_cargo_build_outputs() {

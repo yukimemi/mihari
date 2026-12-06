@@ -1635,9 +1635,12 @@ mod tests {
         viewer.gallery_key(GalleryAction::Move('1'), &ctx);
         assert!(viewer.move_prompt.is_some());
         assert_eq!(viewer.album.pages().len(), 5);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        // These headless input tests have no renderer to consume texture deltas.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             viewer.show_move_prompt(ui.ctx());
-        });
+        })
+        .textures_delta
+        .clear();
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -1648,7 +1651,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| viewer.show_move_prompt(ui.ctx()));
+        ctx.run_ui(input, |ui| viewer.show_move_prompt(ui.ctx()))
+            .textures_delta
+            .clear();
         assert!(viewer.move_prompt.is_none());
         assert_eq!(viewer.album.pages().len(), 5);
         assert_eq!(viewer.gallery.as_ref().unwrap().selected_ids().len(), 2);
@@ -1698,7 +1703,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             viewer.gallery_key(GalleryAction::Search, ui.ctx());
             let rect = ui.max_rect();
             let bottom = rect.bottom() - 26.;
@@ -1707,7 +1712,9 @@ mod tests {
                 Rect::from_min_max(rect.min, pos2(rect.right(), bottom)),
                 Rect::from_min_max(pos2(rect.left(), bottom), rect.max),
             );
-        });
+        })
+        .textures_delta
+        .clear();
         let gallery = viewer.gallery.as_ref().unwrap();
         assert!(!gallery.is_searching());
         assert_eq!(gallery.view.query, "beta");

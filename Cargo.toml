@@ -34,6 +34,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 tokio = { version = "1.54.1", features = ["process", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["system_fonts"] }
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console"] }
 
 [target.'cfg(windows)'.build-dependencies]

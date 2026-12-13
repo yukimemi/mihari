@@ -64,6 +64,46 @@ struct MovePrompt {
     shown_at: Option<u64>,
 }
 
+#[derive(Default)]
+struct HelpScroll {
+    edge: Option<egui::Align>,
+    lines: f32,
+    ignore_wheel: bool,
+}
+
+impl HelpScroll {
+    fn handle(&mut self, event: &egui::Event) -> bool {
+        match event {
+            egui::Event::MouseWheel { .. } => self.ignore_wheel = false,
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => {
+                match (key, modifiers.shift) {
+                    (egui::Key::J, false) => self.lines -= 1.,
+                    (egui::Key::K, false) => self.lines += 1.,
+                    (egui::Key::G, shift) => {
+                        self.edge = Some(if shift {
+                            egui::Align::Max
+                        } else {
+                            egui::Align::Min
+                        });
+                        self.lines = 0.;
+                        // Do not let the tail of an earlier wheel gesture undo the jump.
+                        self.ignore_wheel = true;
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
@@ -83,6 +123,7 @@ pub(crate) struct Viewer {
     saved_gallery: Option<(usize, Gallery)>,
     thumbnail_size: usize,
     help: bool,
+    help_scroll: HelpScroll,
     next_archive: Option<NextArchivePrompt>,
     move_prompt: Option<MovePrompt>,
     notice: Option<String>,
@@ -108,6 +149,7 @@ impl Viewer {
             slideshow: None,
             g_pending: false,
             help: false,
+            help_scroll: HelpScroll::default(),
             gallery: None,
             saved_gallery: None,
             thumbnail_size,
@@ -1173,7 +1215,9 @@ impl Viewer {
         sections
     }
 
-    fn paint_help(&self, ui: &mut egui::Ui, canvas: Rect) {
+    fn paint_help(&mut self, ui: &mut egui::Ui, canvas: Rect) {
+        let edge = self.help_scroll.edge.take();
+        let lines = std::mem::take(&mut self.help_scroll.lines);
         let gallery = self.gallery.as_ref();
         let preview = gallery.is_some_and(|gallery| gallery.preview);
         let margin = 16_f32.min(canvas.width() / 8.).min(canvas.height() / 8.);
@@ -1203,42 +1247,15 @@ impl Viewer {
                     egui::ScrollArea::vertical()
                         .id_salt("shortcut_panel")
                         .auto_shrink([false, false])
+                        .animated(false)
+                        .scroll_source(egui::scroll_area::ScrollSource {
+                            mouse_wheel: !self.help_scroll.ignore_wheel,
+                            ..Default::default()
+                        })
                         .show(ui, |ui| {
                             for section in self.help_sections() {
                                 shortcut_section(ui, &section);
                             }
-                            let (edge, lines) = ui.input(|input| {
-                                let mut edge = None;
-                                let mut lines = 0.;
-                                for event in &input.events {
-                                    let egui::Event::Key {
-                                        key,
-                                        pressed: true,
-                                        modifiers,
-                                        ..
-                                    } = event
-                                    else {
-                                        continue;
-                                    };
-                                    if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
-                                        continue;
-                                    }
-                                    match (key, modifiers.shift) {
-                                        (egui::Key::J, false) => lines -= 1.,
-                                        (egui::Key::K, false) => lines += 1.,
-                                        (egui::Key::G, shift) => {
-                                            edge = Some(if shift {
-                                                egui::Align::Max
-                                            } else {
-                                                egui::Align::Min
-                                            });
-                                            lines = 0.;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                (edge, lines)
-                            });
                             if let Some(edge) = edge {
                                 ui.scroll_to_rect(ui.min_rect(), Some(edge));
                             }
@@ -1330,6 +1347,9 @@ impl eframe::App for Viewer {
                 if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
                     break;
                 }
+                if self.help && self.help_scroll.handle(event) {
+                    continue;
+                }
                 if let Some(action) = ImageAction::from_event(event) {
                     if !self.help
                         && !(matches!(event, egui::Event::Copy) && copy_key)
@@ -1344,6 +1364,9 @@ impl eframe::App for Viewer {
                     }
                 } else if let Some((action, repeat)) = Action::from_event(event) {
                     changed |= self.key(action, repeat, ctx, frame);
+                }
+                if !self.help {
+                    self.help_scroll = HelpScroll::default();
                 }
                 if self.next_archive.is_some() || self.move_prompt.is_some() {
                     break;

@@ -64,6 +64,50 @@ struct MovePrompt {
     shown_at: Option<u64>,
 }
 
+#[derive(Default)]
+struct HelpScroll {
+    edge: Option<egui::Align>,
+    lines: f32,
+    ignore_wheel: bool,
+}
+
+impl HelpScroll {
+    fn handle(&mut self, event: &egui::Event) -> bool {
+        match event {
+            egui::Event::MouseWheel { source, .. }
+                if *source != egui::MouseWheelSource::Momentum =>
+            {
+                self.ignore_wheel = false;
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => {
+                match (key, modifiers.shift) {
+                    (egui::Key::J, false) => self.lines -= 1.,
+                    (egui::Key::K, false) => self.lines += 1.,
+                    (egui::Key::G, shift) => {
+                        self.edge = Some(if shift {
+                            egui::Align::Max
+                        } else {
+                            egui::Align::Min
+                        });
+                        self.lines = 0.;
+                        // Do not let the tail of an earlier wheel gesture undo the jump.
+                        self.ignore_wheel = true;
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 pub(crate) struct Viewer {
     album: Album,
     loader: Loader,
@@ -83,6 +127,7 @@ pub(crate) struct Viewer {
     saved_gallery: Option<(usize, Gallery)>,
     thumbnail_size: usize,
     help: bool,
+    help_scroll: HelpScroll,
     next_archive: Option<NextArchivePrompt>,
     move_prompt: Option<MovePrompt>,
     notice: Option<String>,
@@ -108,6 +153,7 @@ impl Viewer {
             slideshow: None,
             g_pending: false,
             help: false,
+            help_scroll: HelpScroll::default(),
             gallery: None,
             saved_gallery: None,
             thumbnail_size,
@@ -1173,7 +1219,9 @@ impl Viewer {
         sections
     }
 
-    fn paint_help(&self, ui: &mut egui::Ui, canvas: Rect) {
+    fn paint_help(&mut self, ui: &mut egui::Ui, canvas: Rect) {
+        let edge = self.help_scroll.edge.take();
+        let lines = std::mem::take(&mut self.help_scroll.lines);
         let gallery = self.gallery.as_ref();
         let preview = gallery.is_some_and(|gallery| gallery.preview);
         let margin = 16_f32.min(canvas.width() / 8.).min(canvas.height() / 8.);
@@ -1197,14 +1245,29 @@ impl Viewer {
                         (true, false) => "Gallery shortcuts",
                         _ => "Viewer shortcuts",
                     });
+                    ui.label("Scroll: j / k   ·   Top / bottom: g / G");
                     ui.label("Close help: ? / F1 / Esc");
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("shortcut_panel")
                         .auto_shrink([false, false])
+                        .animated(false)
+                        .scroll_source(egui::scroll_area::ScrollSource {
+                            mouse_wheel: !self.help_scroll.ignore_wheel,
+                            ..Default::default()
+                        })
                         .show(ui, |ui| {
                             for section in self.help_sections() {
                                 shortcut_section(ui, &section);
+                            }
+                            if let Some(edge) = edge {
+                                ui.scroll_to_rect(ui.min_rect(), Some(edge));
+                            }
+                            if lines != 0. {
+                                ui.scroll_with_delta(vec2(
+                                    0.,
+                                    lines * ui.spacing().interact_size.y,
+                                ));
                             }
                         });
                 });
@@ -1288,6 +1351,9 @@ impl eframe::App for Viewer {
                 if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
                     break;
                 }
+                if self.help && self.help_scroll.handle(event) {
+                    continue;
+                }
                 if let Some(action) = ImageAction::from_event(event) {
                     if !self.help
                         && !(matches!(event, egui::Event::Copy) && copy_key)
@@ -1302,6 +1368,9 @@ impl eframe::App for Viewer {
                     }
                 } else if let Some((action, repeat)) = Action::from_event(event) {
                     changed |= self.key(action, repeat, ctx, frame);
+                }
+                if !self.help {
+                    self.help_scroll = HelpScroll::default();
                 }
                 if self.next_archive.is_some() || self.move_prompt.is_some() {
                     break;
@@ -1418,6 +1487,50 @@ fn centered(painter: &Painter, rect: Rect, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_jump_blocks_momentum_until_fresh_scroll() {
+        use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        for (modifiers, edge) in [
+            (Modifiers::NONE, egui::Align::Min),
+            (Modifiers::SHIFT, egui::Align::Max),
+        ] {
+            for source in [
+                MouseWheelSource::Trackpad,
+                MouseWheelSource::Wheel,
+                MouseWheelSource::Unknown,
+            ] {
+                let mut scroll = HelpScroll::default();
+                let wheel = |source| Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., if modifiers.shift { 40. } else { -40. }),
+                    source,
+                    phase: TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                };
+
+                scroll.handle(&wheel(MouseWheelSource::Trackpad));
+                scroll.handle(&Event::Key {
+                    key: Key::G,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+
+                let momentum = wheel(MouseWheelSource::Momentum);
+                scroll.handle(&momentum);
+                assert!(scroll.ignore_wheel, "momentum in the jump frame");
+                assert_eq!(scroll.edge.take(), Some(edge));
+                scroll.handle(&momentum);
+                assert!(scroll.ignore_wheel, "momentum in the next frame");
+
+                scroll.handle(&wheel(source));
+                assert!(!scroll.ignore_wheel, "{source:?} should resume scrolling");
+            }
+        }
+    }
 
     #[test]
     fn image_actions_target_selected_page_or_preview() -> anyhow::Result<()> {

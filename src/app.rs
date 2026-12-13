@@ -74,7 +74,11 @@ struct HelpScroll {
 impl HelpScroll {
     fn handle(&mut self, event: &egui::Event) -> bool {
         match event {
-            egui::Event::MouseWheel { .. } => self.ignore_wheel = false,
+            egui::Event::MouseWheel { source, .. }
+                if *source != egui::MouseWheelSource::Momentum =>
+            {
+                self.ignore_wheel = false;
+            }
             egui::Event::Key {
                 key,
                 pressed: true,
@@ -1483,6 +1487,50 @@ fn centered(painter: &Painter, rect: Rect, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_jump_blocks_momentum_until_fresh_scroll() {
+        use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        for (modifiers, edge) in [
+            (Modifiers::NONE, egui::Align::Min),
+            (Modifiers::SHIFT, egui::Align::Max),
+        ] {
+            for source in [
+                MouseWheelSource::Trackpad,
+                MouseWheelSource::Wheel,
+                MouseWheelSource::Unknown,
+            ] {
+                let mut scroll = HelpScroll::default();
+                let wheel = |source| Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., if modifiers.shift { 40. } else { -40. }),
+                    source,
+                    phase: TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                };
+
+                scroll.handle(&wheel(MouseWheelSource::Trackpad));
+                scroll.handle(&Event::Key {
+                    key: Key::G,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+
+                let momentum = wheel(MouseWheelSource::Momentum);
+                scroll.handle(&momentum);
+                assert!(scroll.ignore_wheel, "momentum in the jump frame");
+                assert_eq!(scroll.edge.take(), Some(edge));
+                scroll.handle(&momentum);
+                assert!(scroll.ignore_wheel, "momentum in the next frame");
+
+                scroll.handle(&wheel(source));
+                assert!(!scroll.ignore_wheel, "{source:?} should resume scrolling");
+            }
+        }
+    }
 
     #[test]
     fn image_actions_target_selected_page_or_preview() -> anyhow::Result<()> {

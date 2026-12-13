@@ -1197,6 +1197,7 @@ impl Viewer {
                         (true, false) => "Gallery shortcuts",
                         _ => "Viewer shortcuts",
                     });
+                    ui.label("Scroll: j / k   ·   Top / bottom: g / G");
                     ui.label("Close help: ? / F1 / Esc");
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -1205,6 +1206,47 @@ impl Viewer {
                         .show(ui, |ui| {
                             for section in self.help_sections() {
                                 shortcut_section(ui, &section);
+                            }
+                            let (edge, lines) = ui.input(|input| {
+                                let mut edge = None;
+                                let mut lines = 0.;
+                                for event in &input.events {
+                                    let egui::Event::Key {
+                                        key,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } = event
+                                    else {
+                                        continue;
+                                    };
+                                    if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                                        continue;
+                                    }
+                                    match (key, modifiers.shift) {
+                                        (egui::Key::J, false) => lines -= 1.,
+                                        (egui::Key::K, false) => lines += 1.,
+                                        (egui::Key::G, shift) => {
+                                            edge = Some(if shift {
+                                                egui::Align::Max
+                                            } else {
+                                                egui::Align::Min
+                                            });
+                                            lines = 0.;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                (edge, lines)
+                            });
+                            if let Some(edge) = edge {
+                                ui.scroll_to_rect(ui.min_rect(), Some(edge));
+                            }
+                            if lines != 0. {
+                                ui.scroll_with_delta(vec2(
+                                    0.,
+                                    lines * ui.spacing().interact_size.y,
+                                ));
                             }
                         });
                 });

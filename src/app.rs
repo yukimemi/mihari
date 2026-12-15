@@ -112,7 +112,31 @@ struct MovePrompt {
 enum FileMutation {
     Active { id: usize, key: char },
     Selection(MovePrompt),
-    Undo,
+    Undo(Option<usize>),
+}
+
+impl FileMutation {
+    fn touches_video(&self, album: &Album, page: &Page) -> bool {
+        match self {
+            Self::Active { id, .. } => page.id == *id,
+            Self::Selection(prompt) => prompt.ids.contains(&page.id),
+            Self::Undo(batch) => album
+                .undo_video_sources(*batch)
+                .any(|path| path == page.path.as_path()),
+        }
+    }
+
+    fn has_held_source(&self, album: &Album, mut holds_file: impl FnMut(&Path) -> bool) -> bool {
+        match self {
+            Self::Active { id, .. } => album
+                .page_by_id(*id)
+                .is_some_and(|page| page.kind == PageKind::Video && holds_file(&page.path)),
+            Self::Selection(prompt) => album
+                .video_pages()
+                .any(|page| prompt.ids.contains(&page.id) && holds_file(&page.path)),
+            Self::Undo(batch) => album.undo_video_sources(*batch).any(holds_file),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,7 +193,7 @@ pub(crate) struct Viewer {
     video_id: Option<usize>,
     video_playing: bool,
     volume: u8,
-    file_mutation: Option<FileMutation>,
+    file_mutations: Vec<FileMutation>,
     show_name: bool,
     show_resolution: bool,
     config: Config,
@@ -203,7 +227,7 @@ impl Viewer {
             video_id: None,
             video_playing: false,
             volume: 100,
-            file_mutation: None,
+            file_mutations: Vec::new(),
             show_name: false,
             show_resolution: false,
             spread: config.spread,
@@ -315,6 +339,7 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.close_video();
+        self.file_mutations.clear();
         self.saved_gallery = None;
         self.move_prompt = None;
         self.loader.clear();
@@ -480,9 +505,9 @@ impl Viewer {
         });
     }
 
-    fn undo_move(&mut self, ctx: &Context) {
+    fn undo_move(&mut self, batch: Option<usize>, deferred: bool, ctx: &Context) {
         let focus = self.gallery_focus();
-        let result = self.album.undo_batch();
+        let result = self.album.undo_batch(batch, !deferred);
         self.refresh_after_move(&result.ids, focus, ctx);
         self.notice = Some(if let Some(error) = result.error {
             format!("Undo restored {}: {error}", result.ids.len())
@@ -492,30 +517,66 @@ impl Viewer {
     }
 
     fn queue_mutation(&mut self, mutation: FileMutation, ctx: &Context) {
-        self.stop_slideshow(ctx);
-        self.close_video();
-        self.file_mutation = Some(mutation);
-        self.finish_mutation(ctx);
+        self.request_mutation(mutation, ctx, Playback::holds_file);
     }
 
-    fn finish_mutation(&mut self, ctx: &Context) {
-        if self.file_mutation.is_none() || !self.video.is_closed() {
-            return;
+    fn request_mutation(
+        &mut self,
+        mutation: FileMutation,
+        ctx: &Context,
+        holds_file: impl Fn(&Playback, &Path) -> bool,
+    ) {
+        self.stop_slideshow(ctx);
+        if self
+            .video_id
+            .and_then(|id| self.album.page_by_id(id))
+            .is_some_and(|page| mutation.touches_video(&self.album, page))
+        {
+            // Cancel a matching open even if the worker has not taken it yet.
+            self.close_video();
         }
-        match self.file_mutation.take() {
-            Some(FileMutation::Selection(prompt)) => self.move_selection(prompt, ctx),
-            Some(FileMutation::Undo) => self.undo_move(ctx),
-            Some(FileMutation::Active { id, key }) => {
-                match self.album.move_active(&self.config.move_keys[&key]) {
-                    Ok(()) => {
-                        self.refresh_after_move(&[id], None, ctx);
+        if mutation.has_held_source(&self.album, |path| holds_file(&self.video, path)) {
+            self.file_mutations.push(mutation);
+        } else {
+            self.apply_mutation(mutation, false, ctx);
+        }
+    }
+
+    fn finish_mutations(&mut self, ctx: &Context) {
+        let mut index = 0;
+        while let Some(mutation) = self.file_mutations.get(index) {
+            if mutation.has_held_source(&self.album, |path| self.video.holds_file(path)) {
+                index += 1;
+            } else {
+                let mutation = self.file_mutations.remove(index);
+                self.apply_mutation(mutation, true, ctx);
+            }
+        }
+    }
+
+    fn apply_mutation(&mut self, mutation: FileMutation, deferred: bool, ctx: &Context) {
+        match mutation {
+            FileMutation::Selection(prompt) => self.move_selection(prompt, ctx),
+            FileMutation::Undo(batch) => self.undo_move(batch, deferred, ctx),
+            FileMutation::Active { id, key } => {
+                let focus = self.gallery_focus();
+                match self.album.move_by_id(id, &self.config.move_keys[&key]) {
+                    Ok(removed) => {
+                        let focus =
+                            focus.map(|(index, id)| (index - usize::from(removed < index), id));
+                        self.refresh_after_move(&[id], focus, ctx);
                         self.notice = Some("Moved  ·  u to undo".to_owned());
                     }
                     Err(error) => self.notice = Some(format!("Move failed: {error}")),
                 }
             }
-            None => {}
         }
+    }
+
+    fn video_is_mutation_target(&self, page: &Page) -> bool {
+        self.file_mutations
+            .iter()
+            .any(|mutation| mutation.touches_video(&self.album, page))
     }
 
     fn close_video(&mut self) {
@@ -526,11 +587,11 @@ impl Viewer {
     }
 
     fn sync_video(&mut self) {
-        let page = if self.gallery.is_none() && self.file_mutation.is_none() {
+        let page = if self.gallery.is_none() {
             self.album
                 .pages()
                 .get(self.album.active())
-                .filter(|page| page.kind == PageKind::Video)
+                .filter(|page| page.kind == PageKind::Video && !self.video_is_mutation_target(page))
         } else {
             None
         };
@@ -687,7 +748,7 @@ impl Viewer {
                     self.queue_mutation(FileMutation::Active { id: page.id, key }, ctx);
                 }
             }
-            Action::Undo => self.queue_mutation(FileMutation::Undo, ctx),
+            Action::Undo => self.queue_mutation(FileMutation::Undo(self.album.latest_move()), ctx),
             Action::Slideshow if self.slideshow.is_some() => self.stop_slideshow(ctx),
             Action::Slideshow if !visible.is_empty() => {
                 self.slideshow = Some(Slideshow {
@@ -803,7 +864,7 @@ impl Viewer {
                 return;
             }
             GalleryAction::Undo => {
-                self.queue_mutation(FileMutation::Undo, ctx);
+                self.queue_mutation(FileMutation::Undo(self.album.latest_move()), ctx);
                 return;
             }
             GalleryAction::Open if gallery.current(total).is_none() => return,
@@ -1111,7 +1172,7 @@ impl Viewer {
         let Some(slide) = &mut self.slideshow else {
             return false;
         };
-        if self.help || self.next_archive.is_some() || self.file_mutation.is_some() {
+        if self.help || self.next_archive.is_some() {
             return false;
         }
         let pages = self.album.pages();
@@ -1157,8 +1218,8 @@ impl Viewer {
         }
     }
 
-    fn paint_video(&self, painter: &Painter, canvas: Rect) {
-        if self.file_mutation.is_some() {
+    fn paint_video(&self, painter: &Painter, canvas: Rect, page: &Page) {
+        if self.video_is_mutation_target(page) {
             centered(painter, canvas, "Releasing video file…");
         } else if let VideoStatus::Error(error) = self.video.status() {
             let text = painter.layout(
@@ -1220,7 +1281,7 @@ impl Viewer {
                 canvas,
                 "No files  ·  o to open a file  ·  O to open a folder",
             ),
-            [page] if page.kind == PageKind::Video => self.paint_video(painter, canvas),
+            [page] if page.kind == PageKind::Video => self.paint_video(painter, canvas, page),
             [page] => Self::paint_page(painter, canvas, self.loader.get(page.id)),
             [first, second] => {
                 let (left, right) = match self.direction {
@@ -1601,15 +1662,14 @@ impl eframe::App for Viewer {
                 self.notice = Some(warning);
             }
         }
-        self.finish_mutation(ctx);
+        self.finish_mutations(ctx);
         self.sync_video();
 
         let mut changed = false;
         while let Some(message) = self.desktop.poll() {
             self.notice = Some(message);
         }
-        if self.next_archive.is_none() && self.move_prompt.is_none() && self.file_mutation.is_none()
-        {
+        if self.next_archive.is_none() && self.move_prompt.is_none() {
             let events = ctx.input(|input| input.events.clone());
             let copy_key = has_copy_key(&events);
             let mut copied = false;
@@ -1648,10 +1708,7 @@ impl eframe::App for Viewer {
                 if !self.help {
                     self.help_scroll = HelpScroll::default();
                 }
-                if self.next_archive.is_some()
-                    || self.move_prompt.is_some()
-                    || self.file_mutation.is_some()
-                {
+                if self.next_archive.is_some() || self.move_prompt.is_some() {
                     break;
                 }
             }
@@ -2112,6 +2169,97 @@ mod tests {
         let gallery = viewer.gallery.as_ref().unwrap();
         assert!(gallery.view.query.is_empty());
         assert_eq!(gallery.current(4), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_image_move_and_undo_proceed_while_video_move_waits() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        for (name, content) in [("1.mp4", b'v'), ("2.png", b'i'), ("3.png", b'j')] {
+            std::fs::write(folder.path().join(name), [content])?;
+        }
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        let video = &viewer.album.pages()[0];
+        let held = video.path.clone();
+        let holds_file = |_: &Playback, path: &Path| path == held.as_path();
+        viewer.request_mutation(
+            FileMutation::Active {
+                id: video.id,
+                key: '1',
+            },
+            &ctx,
+            holds_file,
+        );
+        assert!(held.exists());
+        assert!(!sorted.path().join("1.mp4").exists());
+
+        viewer.album.select(1);
+        let image = viewer.album.pages()[1].id;
+        viewer.request_mutation(
+            FileMutation::Active {
+                id: image,
+                key: '1',
+            },
+            &ctx,
+            holds_file,
+        );
+        assert!(!folder.path().join("2.png").exists());
+        assert_eq!(std::fs::read(sorted.path().join("2.png"))?, [b'i']);
+        viewer.request_mutation(
+            FileMutation::Undo(viewer.album.latest_move()),
+            &ctx,
+            holds_file,
+        );
+        assert_eq!(std::fs::read(folder.path().join("2.png"))?, [b'i']);
+        assert!(!sorted.path().join("2.png").exists());
+        assert!(held.exists());
+
+        viewer.album.select(2);
+        viewer.finish_mutations(&ctx);
+        assert!(!held.exists());
+        assert_eq!(std::fs::read(sorted.path().join("1.mp4"))?, [b'v']);
+        assert_eq!(
+            file_name(&viewer.album.pages()[viewer.album.active()]),
+            "3.png"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn new_album_does_not_apply_a_move_deferred_in_the_old_album() -> anyhow::Result<()> {
+        let old = tempfile::tempdir()?;
+        let new = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let old_video = old.path().join("old.mp4");
+        let new_image = new.path().join("new.png");
+        std::fs::write(&old_video, b"old")?;
+        std::fs::write(&new_image, b"new")?;
+
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(old.path(), false)?, config)?;
+        let page = &viewer.album.pages()[0];
+        let held = page.path.clone();
+        viewer.request_mutation(
+            FileMutation::Active {
+                id: page.id,
+                key: '1',
+            },
+            &ctx,
+            |_, path| path == held.as_path(),
+        );
+        viewer.open_path(new.path())?;
+        viewer.finish_mutations(&ctx);
+
+        assert_eq!(std::fs::read(new_image)?, *b"new");
+        assert_eq!(std::fs::read(old_video)?, *b"old");
+        assert!(!sorted.path().join("new.png").exists());
+        assert!(!sorted.path().join("old.mp4").exists());
         Ok(())
     }
 

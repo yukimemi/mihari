@@ -2608,6 +2608,7 @@ dependencies = [
  "alhazen-core",
  "anyhow",
  "arboard",
+ "cc",
  "clap",
  "dirs",
  "eframe",

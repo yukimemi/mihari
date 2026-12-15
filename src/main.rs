@@ -7,6 +7,8 @@ mod gallery;
 mod gallery_view;
 mod input;
 mod loader;
+#[cfg(all(windows, target_env = "msvc"))]
+mod media_foundation;
 mod thumb_disk;
 mod thumbnail;
 mod update;

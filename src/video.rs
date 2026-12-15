@@ -109,7 +109,7 @@ struct Exchange {
     control: Control,
     settings: Settings,
     output: Output,
-    closed_media: u64,
+    held_file: Option<PathBuf>,
     dirty: bool,
     shutdown: bool,
 }
@@ -233,16 +233,15 @@ impl Playback {
         self.visible_size = None;
     }
 
-    /// The worker has dropped the player and demuxer, including any open it was probing.
-    pub(crate) fn is_closed(&self) -> bool {
-        let state = self.mailbox.state.lock().unwrap();
-        state.closed_media == state.generation.media
+    /// Includes an open still probing or a demuxer whose underlying read has not returned.
+    pub(crate) fn holds_file(&self, path: &Path) -> bool {
+        self.mailbox.state.lock().unwrap().held_file.as_deref() == Some(path)
     }
 
     pub(crate) fn set_playing(&mut self, playing: bool) {
         if playing && self.status == VideoStatus::Ended {
             self.restart();
-        } else if self.selected {
+        } else if self.selected && !matches!(self.status, VideoStatus::Error(_)) {
             let mut state = self.mailbox.state.lock().unwrap();
             state.control.playing = Some(playing);
             self.mailbox.notify(&mut state);
@@ -267,7 +266,6 @@ impl Playback {
             state.output.position = self.position;
             self.mailbox.notify(&mut state);
             self.status = VideoStatus::Loading;
-            self.visible_size = None;
         }
     }
 
@@ -386,17 +384,29 @@ fn run(mailbox: &Mailbox, ctx: &egui::Context) {
             drop(active.take());
             let bounds = {
                 let mut state = mailbox.state.lock().unwrap();
-                if state.shutdown || state.generation.media != media {
-                    continue;
+                let released = state.held_file.take().is_some();
+                // Publish the real in-flight path under the same lock as selection changes.
+                let bounds = if !state.shutdown && state.generation.media == media {
+                    if let Selection::Open(path) = &selection {
+                        state.held_file = Some(path.clone());
+                    }
+                    Some(state.settings.bounds)
+                } else {
+                    None
+                };
+                drop(state);
+                if released {
+                    ctx.request_repaint();
                 }
-                if matches!(&selection, Selection::Close) {
-                    state.closed_media = media;
-                }
-                state.settings.bounds
+                bounds
             };
-            match selection {
-                Selection::Open(path) => active = Some((media, Session::open(path, bounds))),
-                Selection::Close => ctx.request_repaint(),
+            if let (Some(bounds), Selection::Open(path)) = (bounds, selection) {
+                let session = Session::open(path, bounds);
+                if session.is_err() {
+                    mailbox.state.lock().unwrap().held_file = None;
+                    ctx.request_repaint();
+                }
+                active = Some((media, session));
             }
         }
 
@@ -473,6 +483,9 @@ impl Session {
             }),
             source_seekable,
             PlayerConfig {
+                #[cfg(all(windows, target_env = "msvc"))]
+                registry: (!crate::media_foundation::available())
+                    .then(|| Arc::new(alhazen_core::backend::Registry::empty_with_native())),
                 max_output_size: Some(bounds),
                 ffmpeg: FfmpegConfig {
                     enabled: false,
@@ -497,6 +510,11 @@ impl Session {
         })
     }
 
+    fn decoded_video(&self) -> bool {
+        // The backend also records a conversion when it produced a frame the viewer never sampled.
+        self.last_frame.is_some() || self.player.stats().conversion != "none"
+    }
+
     fn tick(
         &mut self,
         generation: Generation,
@@ -515,8 +533,10 @@ impl Session {
         self.settings = settings;
 
         let seek = control.seek.or_else(|| {
-            (control.playing == Some(true) && self.player.state() == PlayerState::Ended)
-                .then_some(Seek::To(0.0))
+            (control.playing == Some(true)
+                && self.player.state() == PlayerState::Ended
+                && self.decoded_video())
+            .then_some(Seek::To(0.0))
         });
         if let Some(seek) = seek {
             // The backend intentionally retains its last presented picture across a seek. This
@@ -530,10 +550,10 @@ impl Session {
             self.seen_frame = false;
         }
         if let Some(playing) = control.playing {
-            if playing {
-                self.player.play();
-            } else {
+            if !playing {
                 self.player.pause();
+            } else if self.player.state() != PlayerState::Ended || self.decoded_video() {
+                self.player.play();
             }
         }
 
@@ -570,7 +590,8 @@ impl Session {
             PlayerState::Playing => VideoStatus::Playing,
             PlayerState::Paused if self.seen_frame => VideoStatus::Paused,
             PlayerState::Paused => VideoStatus::Loading,
-            PlayerState::Ended => VideoStatus::Ended,
+            PlayerState::Ended if self.decoded_video() => VideoStatus::Ended,
+            PlayerState::Ended => VideoStatus::Error("No video frames could be decoded".into()),
             PlayerState::Error(error) => VideoStatus::Error(error.to_string()),
         };
         let again = match &status {
@@ -792,7 +813,39 @@ mod tests {
         exchange.select(Selection::Open("second.webm".into()), true);
         exchange.select(Selection::Close, false);
         assert!(matches!(exchange.selection.take(), Some(Selection::Close)));
-        assert_ne!(exchange.closed_media, exchange.generation.media);
+        assert!(exchange.held_file.is_none());
+    }
+
+    #[test]
+    fn empty_video_track_reports_a_terminal_error_without_a_frame() -> anyhow::Result<()> {
+        use std::time::Instant;
+
+        // EBML header, Segment, one VP9 TrackEntry (32x32), then a Cluster with only a Timestamp.
+        const WEBM: &[u8] = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\
+            \x18\x53\x80\x67\xa4\
+            \x16\x54\xae\x6b\x97\xae\x95\xd7\x81\x01\x83\x81\x01\x86\x85V_VP9\
+            \xe0\x86\xb0\x81\x20\xba\x81\x20\
+            \x1f\x43\xb6\x75\x83\xe7\x81\x00";
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("empty.webm");
+        std::fs::write(&path, WEBM)?;
+        let mut playback = Playback::new(egui::Context::default())?;
+        playback.open(&path, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            playback.poll();
+            match playback.status() {
+                VideoStatus::Error(error) => {
+                    assert_eq!(error, "No video frames could be decoded");
+                    assert!(playback.texture().is_none());
+                    break;
+                }
+                VideoStatus::Ended => panic!("an empty track must not advance as normal EOF"),
+                status => assert!(Instant::now() < deadline, "last status: {status:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
     }
 
     #[test]

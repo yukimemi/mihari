@@ -1,7 +1,8 @@
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
@@ -100,8 +101,8 @@ struct Output {
     warning: Option<String>,
 }
 
-/// One pending selection and one frame. The worker never holds this lock while doing I/O,
-/// touching the backend, or waiting for a decoder to release a file.
+/// One pending selection and one frame. File leases can outlive the active player if
+/// alhazen detaches a demuxer stuck in an OS read.
 #[derive(Default)]
 struct Exchange {
     generation: Generation,
@@ -109,7 +110,7 @@ struct Exchange {
     control: Control,
     settings: Settings,
     output: Output,
-    held_file: Option<PathBuf>,
+    held_files: Vec<(u64, Arc<Path>)>,
     dirty: bool,
     shutdown: bool,
 }
@@ -188,11 +189,18 @@ pub(crate) struct Playback {
 
 impl Playback {
     pub(crate) fn new(ctx: egui::Context) -> io::Result<Self> {
+        Self::spawn(ctx, Session::open)
+    }
+
+    fn spawn(
+        ctx: egui::Context,
+        open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String> + Send + 'static,
+    ) -> io::Result<Self> {
         let mailbox = Arc::new(Mailbox::default());
         thread::Builder::new().name("mihari-video".into()).spawn({
             let ctx = ctx.clone();
             let mailbox = Arc::clone(&mailbox);
-            move || run(&mailbox, &ctx)
+            move || run(&mailbox, &ctx, open)
         })?;
         Ok(Self {
             ctx,
@@ -235,7 +243,13 @@ impl Playback {
 
     /// Includes an open still probing or a demuxer whose underlying read has not returned.
     pub(crate) fn holds_file(&self, path: &Path) -> bool {
-        self.mailbox.state.lock().unwrap().held_file.as_deref() == Some(path)
+        self.mailbox
+            .state
+            .lock()
+            .unwrap()
+            .held_files
+            .iter()
+            .any(|(_, held)| &**held == path)
     }
 
     pub(crate) fn set_playing(&mut self, playing: bool) {
@@ -353,7 +367,11 @@ fn physical_bounds(size_in_points: egui::Vec2, pixels_per_point: f32, limit: u32
     (physical(size_in_points.x), physical(size_in_points.y))
 }
 
-fn run(mailbox: &Mailbox, ctx: &egui::Context) {
+fn run(
+    mailbox: &Arc<Mailbox>,
+    ctx: &egui::Context,
+    open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String>,
+) {
     let mut active: Option<(u64, Result<Session, String>)> = None;
     let mut again = None;
     loop {
@@ -382,30 +400,27 @@ fn run(mailbox: &Mailbox, ctx: &egui::Context) {
         };
         if let Some((media, selection)) = selection {
             drop(active.take());
-            let bounds = {
+            if let Selection::Open(path) = selection {
                 let mut state = mailbox.state.lock().unwrap();
-                let released = state.held_file.take().is_some();
-                // Publish the real in-flight path under the same lock as selection changes.
-                let bounds = if !state.shutdown && state.generation.media == media {
-                    if let Selection::Open(path) = &selection {
-                        state.held_file = Some(path.clone());
-                    }
-                    Some(state.settings.bounds)
+                if state.shutdown || state.generation.media != media {
+                    continue;
+                }
+                let bounds = state.settings.bounds;
+                // Bound the number of demuxers whose OS reads can outlive their player.
+                let session = if state.held_files.len() >= MAX_OPEN_FILES {
+                    Err("Previous video files are still waiting for disk reads".to_owned())
                 } else {
-                    None
+                    let path = Arc::<Path>::from(path);
+                    state.held_files.push((media, Arc::clone(&path)));
+                    let lease = FileLease {
+                        mailbox: Arc::clone(mailbox),
+                        ctx: ctx.clone(),
+                        media,
+                        path,
+                    };
+                    drop(state);
+                    open(lease, bounds)
                 };
-                drop(state);
-                if released {
-                    ctx.request_repaint();
-                }
-                bounds
-            };
-            if let (Some(bounds), Selection::Open(path)) = (bounds, selection) {
-                let session = Session::open(path, bounds);
-                if session.is_err() {
-                    mailbox.state.lock().unwrap().held_file = None;
-                    ctx.request_repaint();
-                }
                 active = Some((media, session));
             }
         }
@@ -441,10 +456,36 @@ fn run(mailbox: &Mailbox, ctx: &egui::Context) {
     }
 }
 
+const MAX_OPEN_FILES: usize = 4;
+
+struct FileLease {
+    mailbox: Arc<Mailbox>,
+    ctx: egui::Context,
+    media: u64,
+    path: Arc<Path>,
+}
+
+impl FileLease {
+    fn is_current(&self) -> bool {
+        let state = self.mailbox.state.lock().unwrap();
+        !state.shutdown && state.generation.media == self.media
+    }
+}
+
+impl Drop for FileLease {
+    fn drop(&mut self) {
+        self.mailbox
+            .state
+            .lock()
+            .unwrap()
+            .held_files
+            .retain(|(media, _)| *media != self.media);
+        self.ctx.request_repaint();
+    }
+}
+
 struct Session {
-    // Field drop order matters: stop the player before waiting for the demuxer's file handle.
     player: Player,
-    _released: FileRelease,
     settings: Settings,
     duration: Option<Duration>,
     display_size: Option<[u32; 2]>,
@@ -454,34 +495,34 @@ struct Session {
 }
 
 impl Session {
-    fn open(path: PathBuf, bounds: (u32, u32)) -> Result<Self, String> {
-        let mut source = Source::File(path)
-            .open()
-            .map_err(|error| error.to_string())?;
-        let format = demux::probe(source.as_mut())
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "Unsupported video container".to_owned())?;
-        let source_seekable = source.is_seekable();
-        let demuxer = NativeBackend
-            .open_demuxer(format, source)
-            .map_err(|error| error.to_string())?;
-        if !demuxer
-            .streams()
+    fn open(lease: FileLease, bounds: (u32, u32)) -> Result<Self, String> {
+        let demuxer = open_demuxer(&lease.path).map_err(|error| error.to_string())?;
+        Self::with_demuxer(lease, demuxer, bounds)
+    }
+
+    fn with_demuxer(
+        lease: FileLease,
+        demuxer: Box<dyn Demuxer>,
+        bounds: (u32, u32),
+    ) -> Result<Self, String> {
+        let streams = demuxer.streams();
+        let video = streams
             .iter()
-            .any(|stream| stream.kind == StreamKind::Video)
-        {
-            return Err("No video track".to_owned());
-        }
-        let (sender, receiver) = mpsc::channel();
-        let released = FileRelease(receiver);
-        // alhazen may detach an I/O-blocked demux thread on drop. Observe its actual destruction
-        // before acknowledging a close, so no file operation races the open handle.
+            .find(|stream| stream.kind == StreamKind::Video)
+            .ok_or_else(|| "No video track".to_owned())?;
+        let verify_track = streams
+            .iter()
+            .any(|stream| stream.kind == StreamKind::Audio)
+            .then_some(video.id);
         let player = Player::open_with_demuxer(
             Box::new(TrackedDemuxer {
                 demuxer,
-                _released: sender,
+                verify_track,
+                prefix: VecDeque::new(),
+                update: None,
+                lease,
             }),
-            source_seekable,
+            true,
             PlayerConfig {
                 #[cfg(all(windows, target_env = "msvc"))]
                 registry: (!crate::media_foundation::available())
@@ -499,7 +540,6 @@ impl Session {
             duration: player.duration(),
             display_size: player.video_size().map(|(width, height)| [width, height]),
             player,
-            _released: released,
             settings: Settings {
                 bounds,
                 ..Default::default()
@@ -623,18 +663,59 @@ impl Session {
     }
 }
 
-struct FileRelease(mpsc::Receiver<()>);
-
-impl Drop for FileRelease {
-    fn drop(&mut self) {
-        let _ = self.0.recv();
-    }
+fn open_demuxer(path: &Path) -> alhazen_core::Result<Box<dyn Demuxer>> {
+    let mut source = Source::File(path.to_owned()).open()?;
+    let format = demux::probe(source.as_mut())?.ok_or(alhazen_core::Error::Unsupported(
+        "unsupported video container",
+    ))?;
+    NativeBackend.open_demuxer(format, source)
 }
 
 struct TrackedDemuxer {
     demuxer: Box<dyn Demuxer>,
-    // Disconnection is observed only after `demuxer` (and its source file) have dropped.
-    _released: mpsc::Sender<()>,
+    verify_track: Option<u32>,
+    prefix: VecDeque<(Packet, Option<StreamInfo>)>,
+    update: Option<StreamInfo>,
+    // Drop after the demuxer closes the source, even if Player::drop detached its thread.
+    lease: FileLease,
+}
+
+impl TrackedDemuxer {
+    fn verify_start(&mut self) -> alhazen_core::Result<()> {
+        let Some(video_id) = self.verify_track.take() else {
+            return Ok(());
+        };
+        let mut bytes = 0usize;
+        let mut replay = true;
+        // Don't pass leading audio into alhazen before knowing that the selected video track
+        // has a packet. Otherwise its paused audio buffers can prevent the demuxer reaching EOF.
+        while self.lease.is_current() {
+            let packet = self.demuxer.next_packet()?.ok_or_else(|| {
+                alhazen_core::Error::Decode("No video frames could be decoded".into())
+            })?;
+            let video = packet.stream == video_id;
+            let update = self.demuxer.take_stream_update();
+            if replay {
+                bytes = bytes.saturating_add(packet.data.len());
+                if self.prefix.len() == 64 || bytes > 1024 * 1024 {
+                    // Reopen from byte zero only for unusually large pre-roll; don't retain it.
+                    self.prefix.clear();
+                    replay = false;
+                } else {
+                    self.prefix.push_back((packet, update));
+                }
+            }
+            if video {
+                if !replay {
+                    self.demuxer = open_demuxer(&self.lease.path)?;
+                }
+                return Ok(());
+            }
+        }
+        Err(alhazen_core::Error::Decode(
+            "Video selection changed".into(),
+        ))
+    }
 }
 
 impl Demuxer for TrackedDemuxer {
@@ -643,10 +724,20 @@ impl Demuxer for TrackedDemuxer {
     }
 
     fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
-        self.demuxer.next_packet()
+        self.verify_start()?;
+        if let Some((packet, update)) = self.prefix.pop_front() {
+            self.update = update;
+            Ok(Some(packet))
+        } else {
+            let packet = self.demuxer.next_packet()?;
+            self.update = self.demuxer.take_stream_update();
+            Ok(packet)
+        }
     }
 
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
+        self.verify_start()?;
+        self.prefix.clear();
         self.demuxer.seek(target)
     }
 
@@ -655,7 +746,7 @@ impl Demuxer for TrackedDemuxer {
     }
 
     fn take_stream_update(&mut self) -> Option<StreamInfo> {
-        self.demuxer.take_stream_update()
+        self.update.take()
     }
 }
 
@@ -778,7 +869,164 @@ impl GlowTexture {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, time::Instant};
+
+    use alhazen_core::demux::Codec;
+
     use super::*;
+
+    fn wait_for(mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !check() {
+            assert!(
+                Instant::now() < deadline,
+                "playback worker did not make progress"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct TestVideo {
+        streams: [StreamInfo; 1],
+        block: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        first: bool,
+    }
+
+    impl Demuxer for TestVideo {
+        fn streams(&self) -> &[StreamInfo] {
+            &self.streams
+        }
+
+        fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
+            if let Some((started, resume)) = self.block.take() {
+                started.send(()).unwrap();
+                let _ = resume.recv();
+            }
+            // A 32x32 red VP8 keyframe.
+            Ok(std::mem::take(&mut self.first).then(|| Packet {
+                stream: 1,
+                pts: Duration::ZERO,
+                keyframe: true,
+                data: b"\x10\x03\x00\x9d\x01\x2a\x20\x00\x20\x00\x00\x47\x08\x85\x85\x88\
+                    \x99\x84\x88\x02\x02\x02\x75\xaa\x03\xf8\x03\xfa\x02\x08\x59\x2e\x90\
+                    \x70\xfe\xfd\x6e\xf3\xff\xe4\x6f\xe3\xe7\x46\xff\xc8\xe3\xff\xfc\x4a\
+                    \x9e\xe3\x89\xe3\xff\xfc\x46\x80"
+                    .to_vec(),
+                generation: 0,
+            }))
+        }
+
+        fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
+            self.first = true;
+            Ok(target)
+        }
+    }
+
+    #[test]
+    fn subsequent_video_decodes_while_old_demuxer_is_still_blocked() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let old = Path::new("stalled.webm");
+        let new = Path::new("next.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
+            stream.width = 32;
+            stream.height = 32;
+            let block = if &*lease.path == old {
+                gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Session::with_demuxer(
+                lease,
+                Box::new(TestVideo {
+                    streams: [stream],
+                    block,
+                    first: true,
+                }),
+                bounds,
+            )
+        })?;
+        playback.open(old, false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        playback.open(new, false);
+        wait_for(|| {
+            playback.poll();
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .frame
+                .is_some()
+        });
+        assert!(
+            playback.holds_file(old),
+            "stalled file must still be protected"
+        );
+        resume.send(())?;
+        wait_for(|| !playback.holds_file(old));
+        Ok(())
+    }
+
+    fn audio_without_video() -> Vec<u8> {
+        fn element(id: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(id);
+            if payload.len() < 127 {
+                out.push(0x80 | payload.len() as u8);
+            } else {
+                out.extend_from_slice(&(0x4000 | payload.len() as u16).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+        }
+
+        let mut webm = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm".to_vec();
+        let mut segment = Vec::new();
+        let tracks = b"\xae\x95\xd7\x81\x01\x83\x81\x01\x86\x85V_VP9\
+            \xe0\x86\xb0\x81\x20\xba\x81\x20\
+            \xae\xaf\xd7\x81\x02\x83\x81\x02\x86\x86A_OPUS\
+            \x63\xa2\x93OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00\
+            \xe1\x89\xb5\x84\x47\x3b\x80\x00\x9f\x81\x01";
+        element(b"\x16\x54\xae\x6b", tracks, &mut segment);
+        let mut cluster = b"\xe7\x81\x00".to_vec();
+        // Decodable 20 ms Opus silence; exceed the pipeline packet queue and the startup buffer.
+        for i in 0i16..512 {
+            let [hi, lo] = (i * 20).to_be_bytes();
+            element(
+                b"\xa3",
+                &[0x82, hi, lo, 0x80, 0xf8, 0xff, 0xfe],
+                &mut cluster,
+            );
+        }
+        element(b"\x1f\x43\xb6\x75", &cluster, &mut segment);
+        element(b"\x18\x53\x80\x67", &segment, &mut webm);
+        webm
+    }
+
+    #[test]
+    fn audio_only_packets_with_a_declared_video_track_are_a_playback_error() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("audio-with-empty-video.webm");
+        std::fs::write(&path, audio_without_video())?;
+        let mut player = Playback::new(egui::Context::default())?;
+        player.open(&path, true);
+        wait_for(|| {
+            player.poll();
+            if let VideoStatus::Error(message) = player.status() {
+                assert!(
+                    message.contains("No video frames could be decoded"),
+                    "{message}"
+                );
+                true
+            } else {
+                assert_ne!(player.status(), &VideoStatus::Ended);
+                false
+            }
+        });
+        Ok(())
+    }
 
     #[test]
     fn an_open_and_seek_never_publish_a_superseded_frame_or_eof() {
@@ -813,13 +1061,11 @@ mod tests {
         exchange.select(Selection::Open("second.webm".into()), true);
         exchange.select(Selection::Close, false);
         assert!(matches!(exchange.selection.take(), Some(Selection::Close)));
-        assert!(exchange.held_file.is_none());
+        assert!(exchange.held_files.is_empty());
     }
 
     #[test]
     fn empty_video_track_reports_a_terminal_error_without_a_frame() -> anyhow::Result<()> {
-        use std::time::Instant;
-
         // EBML header, Segment, one VP9 TrackEntry (32x32), then a Cluster with only a Timestamp.
         const WEBM: &[u8] = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\
             \x18\x53\x80\x67\xa4\

@@ -330,8 +330,13 @@ impl Album {
         start..end
     }
 
+    fn run_has_cover(cover: bool, run_start: usize) -> bool {
+        cover && run_start == 0
+    }
+
     fn visible_image_spread(&self, cover: bool, run: &Range<usize>) -> Range<usize> {
-        let first_pair = run.start + usize::from(cover != self.spread_shifted);
+        let first_pair =
+            run.start + usize::from(Self::run_has_cover(cover, run.start) != self.spread_shifted);
         if self.active < first_pair {
             return self.active..self.active + 1;
         }
@@ -403,7 +408,8 @@ impl Album {
         if !run.contains(&shifted) {
             return false;
         }
-        self.spread_shifted = (shifted - run.start) % 2 != usize::from(cover);
+        self.spread_shifted =
+            ((shifted - run.start) % 2 != 0) != Self::run_has_cover(cover, run.start);
         self.select(shifted);
         true
     }
@@ -791,18 +797,7 @@ mod tests {
         }
         album.rebuild_video_indices();
         let paired = [0..2, 2..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
-        let covers = [
-            0..1,
-            1..3,
-            3..4,
-            4..5,
-            5..6,
-            6..8,
-            8..9,
-            9..10,
-            10..11,
-            11..12,
-        ];
+        let covers = [0..1, 1..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
         for (cover, expected) in [(false, &paired[..]), (true, &covers[..])] {
             album.select(0);
             assert!(!album.step_display(false, false, true, cover));
@@ -826,20 +821,23 @@ mod tests {
 
     #[test]
     fn mixed_spread_shift_is_relative_to_the_image_run_and_does_not_cross_video() {
-        let mut album = album(7);
-        album.pages[2].kind = PageKind::Video;
-        album.rebuild_video_indices();
-        album.select(3);
-        assert_eq!(album.visible(true, false), 3..5);
-        assert!(!album.shift_spread(false, false));
-        assert!(album.shift_spread(false, true));
-        assert_eq!(album.visible(true, false), 4..6);
-        assert!(album.shift_spread(false, false));
-        assert_eq!(album.visible(true, false), 3..5);
-        album.select(2);
-        assert!(!album.shift_spread(false, true));
-        assert!(!album.shift_spread(false, false));
-        assert_eq!(album.visible(true, false), 2..3);
+        for (video, cover) in [(2, false), (2, true), (0, true)] {
+            let mut album = album(7);
+            album.pages[video].kind = PageKind::Video;
+            album.rebuild_video_indices();
+            let first_image = video + 1;
+            album.select(first_image);
+            assert_eq!(album.visible(true, cover), first_image..first_image + 2);
+            assert!(!album.shift_spread(cover, false));
+            assert!(album.shift_spread(cover, true));
+            assert_eq!(album.visible(true, cover), first_image + 1..first_image + 3);
+            assert!(album.shift_spread(cover, false));
+            assert_eq!(album.visible(true, cover), first_image..first_image + 2);
+            album.select(video);
+            assert!(!album.shift_spread(cover, true));
+            assert!(!album.shift_spread(cover, false));
+            assert_eq!(album.visible(true, cover), video..video + 1);
+        }
     }
 
     #[test]

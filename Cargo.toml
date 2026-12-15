@@ -10,7 +10,7 @@ readme = "README.md"
 include = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/build.rs", "/src/**", "/assets/**"]
 
 [dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["native", "native-aac", "audio-output"] }
+alhazen-core = { version = "=0.7.3", default-features = false, features = ["native", "native-aac", "native-mp3", "audio-output"] }
 anyhow = "1.0.105"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 clap = { version = "4.6.10", features = ["derive"] }

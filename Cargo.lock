@@ -69,6 +69,7 @@ dependencies = [
  "rtrb",
  "rubato",
  "rusty_aac",
+ "rusty_mp3",
  "thiserror 2.0.21",
  "url",
  "vp9-mt",
@@ -4226,6 +4227,12 @@ name = "rusty_aac"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e04c29725b2f5c77bdd84f4f2ef65e902714d1b15ffe8afc8e02c3cecb2b680"
+
+[[package]]
+name = "rusty_mp3"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc136ac5835a05cd84a7cb8ec91d2ad8e87f7c9120c5c322fb1a7089ccd54d4"
 
 [[package]]
 name = "same-file"

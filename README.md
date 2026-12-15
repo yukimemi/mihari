@@ -2,25 +2,34 @@
 
 ![Mihari](assets/logo.svg)
 
-Mihari is a keyboard-driven image viewer and sorter built in Rust.
+Mihari is a keyboard-driven image viewer and sorter with in-window video playback.
 
-Prebuilt binaries for Windows (x86-64), macOS (Apple Silicon), and Linux (x86-64, glibc) are available on [GitHub Releases](https://github.com/yukimemi/mihari/releases/latest).
+Prebuilt binaries for Windows (x86-64), macOS (Apple Silicon), and Linux (x86-64, glibc) are available on [GitHub Releases](https://github.com/yukimemi/mihari/releases/latest). On Linux the prebuilt binary needs the ALSA shared library (`libasound.so.2`, packaged as `libasound2t64` or `libasound2` on Ubuntu/Debian). No external player, FFmpeg executable, or NASM is needed at runtime.
+
+To install from source, prepare the build dependencies before running `cargo install mihari --locked` or `cargo install --path . --locked` from a checkout. This also applies to manual self-updates of Cargo installs.
+
+| Build target | Additional build prerequisites |
+| --- | --- |
+| Windows x86-64 | Put [NASM](https://www.nasm.us/) on `PATH` (for example, `scoop install nasm`). |
+| Linux x86-64 | Install NASM, `pkg-config`, and ALSA development files. On Ubuntu/Debian: `sudo apt install nasm pkg-config libasound2-dev`. |
+| macOS Apple Silicon | No additional NASM or ALSA setup. |
 
 ```powershell
 cargo install mihari --locked
 mihari 'D:\Pictures\Manga'
 mihari 'D:\Pictures\Manga\Volume 1.cbz'
+mihari 'D:\Videos\Clip.mp4'
 mihari --recurse 'D:\Pictures'
 mihari
 ```
 
-An explicit folder, image, or archive takes precedence over the startup folders in the configuration. Opening an image starts on that image and scans its containing folder. With no path, Mihari opens the configured `folders` as one album, in the order listed. With no configured folders, it opens an empty window; use `o` or `O` to open an album. To build from a checkout, use `cargo install --path . --locked`.
+An explicit folder, image, video, or archive takes precedence over the startup folders in the configuration. Opening an image or video starts on that file and scans its containing folder. With no path, Mihari opens the configured `folders` as one album, in the order listed. With no configured folders, it opens an empty window; use `o` or `O` to open an album.
 
 On Windows 11 24H2 (build 26100) or later, opening `mihari.exe` from Explorer or a shortcut does not allocate a console. Running it from a terminal still uses that terminal, including CLI exit codes and redirected streams. Older Windows versions ignore the console allocation policy and may open a console alongside the viewer.
 
-Images are sorted naturally within each directory (`page2` before `page10`). With recursion enabled, each directory's images come before its subdirectories, which are visited in natural order. Directory links are not followed, and overlapping roots do not repeat images. `--recurse` (`-r`) and `--no-recurse` override the configuration. The effective setting also applies to folders opened from the window.
+Images and videos are sorted together in natural order within each directory (`page2` before `page10`). With recursion enabled, each directory's media come before its subdirectories, which are visited in natural order. Directory links are not followed, and overlapping roots do not repeat files. `--recurse` (`-r`) and `--no-recurse` override the configuration. The effective setting also applies to folders opened from the window.
 
-Open a `.zip` or `.cbz` directly or with `o`. Each archive is a separate read-only album: images in nested directories are included and sorted naturally by their full path inside the archive. Pages are loaded on demand without extracting them to disk, and move shortcuts do not modify the archive. Stored and Deflate-compressed ZIP entries are supported; encrypted archives and RAR files are not. Folder scans still include only loose images.
+Open a `.zip` or `.cbz` directly or with `o`. Each archive is a separate read-only, image-only album: images in nested directories are included and sorted naturally by their full path inside the archive. Pages are loaded on demand without extracting them to disk, and move shortcuts do not modify the archive. Stored and Deflate-compressed ZIP entries are supported; encrypted archives and RAR files are not. Folder scans include loose images and videos but do not open archives.
 
 Press `j` or `l` again on the last page or spread to ask before opening the next ZIP/CBZ in the same folder, in natural filename order. Choose **Open next file** or press `Enter` after the prompt appears to start on page 1. Holding `Enter` does not confirm. Choose **Cancel** or press `Esc` to stay. No prompt is shown if there is no next archive, and the slideshow still loops within the current archive.
 
@@ -31,19 +40,19 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `Ctrl-f` / `Ctrl-b`, `Ctrl-d` / `Ctrl-u` | Forward / back by full or half page jump |
 | `Ctrl-o` / `Ctrl-i` | Older / newer jump in the current album |
 | `Enter` | Open thumbnail gallery |
-| `o`, `O` | Open an image or ZIP/CBZ archive, open a folder |
+| `o`, `O` | Open an image, video, or ZIP/CBZ archive; open a folder |
 | `v`, `r` | Toggle spreads, reverse reading direction |
 | `[`, `]` | Shift the current spread back or forward by one page |
 | `Tab` | Select the other page in a spread (the footer shows the selected side) |
 | `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | Copy original-resolution image data, copy its local path, open its containing folder |
-| A key from `[move]`, `u` | Move the selected image, undo the last move |
+| A key from `[move]`, `u` | Move the selected file, undo the last move |
 | `s`, `t` | Toggle slideshow, toggle always-on-top |
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
 
-Image actions target the selected page in a spread or the focused image in the gallery preview. On macOS, Command also works in place of Ctrl for these three shortcuts. Archive pages can be copied as image data, but have no local image path or containing folder. Results and failures appear in the footer.
+These actions target the selected page in a spread or the focused file in the gallery preview. On macOS, Command also works in place of Ctrl for these three shortcuts. Archive pages can be copied as image data, but have no local image path or containing folder. Videos have a local path and containing folder, but cannot be copied as image data. Results and failures appear in the footer.
 
-The gallery uses the same album, including archive pages. Use `h` / `l` to move left / right, `j` / `k` to move down / up, `gg` / `G` to jump to the first / last image, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused image (the blue outline). Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same image.
+The gallery uses the same album, including archive pages. Videos have a badge instead of an image thumbnail. Use `h` / `l` to move left / right, `j` / `k` to move down / up, `gg` / `G` to jump to the first / last item, and `Ctrl+d` / `Ctrl+u` to move half a screen. Press `p` to toggle a larger preview, retaining the same navigation shortcuts. `Enter` opens the focused item (the blue outline) in the viewer. Moving focus does not change the multi-selection. Entering the gallery again restores the selected files and thumbnail size, and restores the scroll position when returning to the same item.
 
 Gallery display, search and sort shortcuts:
 
@@ -53,18 +62,18 @@ Gallery display, search and sort shortcuts:
 | `r` | Toggle image resolutions under thumbnails (EXIF rotation applied; read from headers in the background, `…` while loading, `?` if unreadable) |
 | `s` | Cycle sort: album order, name ascending, name descending (natural, case-insensitive; ties keep album order) |
 | `/` | Filter by file name (case-insensitive substring, live). `Enter` keeps the filter, `Esc` restores the previous one |
-| `Space` | Toggle selection of the focused image; set the range anchor |
+| `Space` | Toggle selection of the focused item; set the range anchor |
 | `Shift+Space` | Add the inclusive range from the anchor to focus in display order (if the anchor is hidden or absent, select focus and set a new anchor) |
-| `Ctrl+A` | Add all filtered images to the selection |
-| `Ctrl+Shift+A` | Clear all selections, including hidden images, and the anchor |
-| `Alt+` configured move key | Move the selected images (including hidden ones) after confirmation |
+| `Ctrl+A` | Add all filtered items to the selection |
+| `Ctrl+Shift+A` | Clear all selections, including hidden items, and the anchor |
+| `Alt+` configured move key | Move the selected files (including hidden ones) after confirmation |
 | `u` | Undo the last move or batch |
 | `Esc` | Close preview, clear filter, clear selection, then return to the viewer |
 | `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | In preview: copy image data, copy local path, open containing folder |
 
-Sorting and filtering only change the gallery's display; the album order is untouched. Focus stays on the same image while it is shown; if filtered out, the nearest following image (then the nearest preceding one) receives focus. With no matches, movement, `Enter` and `p` do nothing until the filter changes. Selected files retain their selection across sorts, filters, reflow and viewer round trips. The green check badge marks selected cells; the footer shows the total selected count and how many are hidden by the filter. Opening another album clears selection.
+Sorting and filtering only change the gallery's display; the album order is untouched. Focus stays on the same item while it is shown; if filtered out, the nearest following item (then the nearest preceding one) receives focus. With no matches, movement, `Enter` and `p` do nothing until the filter changes. Selected files retain their selection across sorts, filters, reflow and viewer round trips. The green check badge marks selected cells; the footer shows the total selected count and how many are hidden by the filter. Opening another album clears selection.
 
-Gallery moves require an explicit selection, even for one file. The confirmation lists the destination and the total and hidden selection counts; Cancel is the default. Tab to **Move images** and press Enter, or click it, to confirm. Archives cannot be moved. A failed move leaves that image selected; successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer still move only the active image.
+Gallery moves require an explicit selection, even for one file. The confirmation lists the destination and the total and hidden selection counts; Cancel is the default. Tab to the move button and press Enter, or click it, to confirm. Archives cannot be moved. A failed move leaves that file selected; successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer still move only the active file.
 
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps focus visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 
@@ -78,9 +87,24 @@ Set `MIHARI_THUMBNAIL_STATS=1` to print cumulative decode attempts, disk and mem
 
 In spread mode, `[` and `]` change the page pairing. For example, `]` shifts pages 2–3 to 3–4, and `l` then advances to 5–6. The adjusted pairing stays in effect until you shift it again or open another album.
 
-Page jumps count source images from the selected page, regardless of reading direction. In spread mode they preserve the current pairing and move to the adjacent spread if the target would remain in the current spread. Jumps stop at album bounds without opening another archive. Page jumps and `gg` / `G` record the previous location when the visible page or spread changes; a new jump discards newer history. Opening another album resets jump history. Moved images are removed from history even if restored by undo.
+Page jumps count album entries from the selected page, regardless of reading direction. In spread mode they preserve the current pairing and move to the adjacent spread if the target would remain in the current spread. Jumps stop at album bounds without opening another archive. Page jumps and `gg` / `G` record the previous location when the visible page or spread changes; a new jump discards newer history. Opening another album resets jump history. Moved files are removed from history even if restored by undo.
 
 Moves and undos never overwrite existing files. You can undo multiple moves until you open another album or quit. The slideshow loops and restores the pre-slideshow window level when stopped. Always-on-top is not supported on Wayland.
+
+## Local video playback
+
+Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (`.mkv`, `.webm`), and MPEG transport stream (`.ts`, `.m2ts`) videos. A video occupies one page even in spread mode. It plays with audio in the same viewer, starts paused in normal browsing, and stops when you navigate away or enter the gallery.
+
+| Video key | Action |
+| --- | --- |
+| `Space` | Play or pause; replay from the start after the end |
+| `Left` / `Right` | Seek back / forward 5 seconds |
+| `Shift+Left` / `Shift+Right` | Seek back / forward 30 seconds |
+| `Up` / `Down` | Raise / lower volume |
+
+The slideshow starts videos automatically and waits for them to finish. `Space` pauses both the video and slideshow advance; press it again to resume. `s` stops the slideshow and pauses the current video. A single video loops during the slideshow. If a video cannot play, Mihari shows the error and waits the usual slide delay before advancing; a single failed video stays on its error without repeatedly reopening.
+
+Container support does not guarantee codec support. Mihari uses its built-in decoders and platform decoders (Media Foundation on Windows and VideoToolbox on macOS). On Linux, H.264 requires a compatible GPU and driver with VA-API or NVIDIA NVDEC decoding. If a codec or its decoder is unavailable, or the file is damaged, only that video is affected.
 
 ## Updates
 

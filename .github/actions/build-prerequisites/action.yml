@@ -1,0 +1,30 @@
+name: Desktop build prerequisites
+description: Install NASM and the Linux ALSA development files needed by the media engine.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build prerequisites
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        packages=(pkg-config libasound2-dev)
+        if [[ "$RUNNER_ARCH" == X64 ]]; then
+          packages+=(nasm)
+        fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+    - name: Add NASM to PATH on Windows x64
+      if: runner.os == 'Windows' && runner.arch == 'X64'
+      shell: pwsh
+      run: |
+        $version = '3.02'
+        $archive = Join-Path $env:RUNNER_TEMP "nasm-$version-win64.zip"
+        $uri = "https://www.nasm.us/pub/nasm/releasebuilds/$version/win64/nasm-$version-win64.zip"
+        Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 30 -MaximumRetryCount 2
+        $expected = '161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7'
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+          throw 'NASM archive SHA-256 mismatch'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+        Join-Path $env:RUNNER_TEMP "nasm-$version" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append

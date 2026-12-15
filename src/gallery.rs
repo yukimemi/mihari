@@ -1,12 +1,28 @@
 use std::{collections::HashSet, ops::Range};
 
-use eframe::egui::{Event, Key};
+use eframe::egui::{self, Event, Key};
 
 use crate::{album::Page, gallery_view::View};
 
 pub(crate) const SIZES: [usize; 5] = [96, 128, 160, 224, 320];
 const GAP: f32 = 8.;
 const OVERSCAN: usize = 2;
+
+pub(crate) fn paint_video_badge(painter: &egui::Painter, bounds: egui::Rect) {
+    let painter = painter.with_clip_rect(bounds);
+    let text = painter.layout_no_wrap(
+        "▶ VIDEO".into(),
+        egui::FontId::proportional(12.),
+        egui::Color32::WHITE,
+    );
+    let size = text.size();
+    painter.rect_filled(
+        egui::Rect::from_center_size(bounds.center(), size + egui::vec2(12., 6.)),
+        4.,
+        egui::Color32::from_rgb(47, 65, 95),
+    );
+    painter.galley(bounds.center() - size / 2., text, egui::Color32::WHITE);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GalleryAction {
@@ -782,6 +798,7 @@ mod tests {
             .map(|id| Page {
                 id: 10_000 + id,
                 path: if id < 5000 { "cat.png" } else { "dog.png" }.into(),
+                kind: crate::album::PageKind::Image,
             })
             .collect();
         let mut gallery = Gallery::new(0, 160);
@@ -804,6 +821,39 @@ mod tests {
         gallery.clear_selection();
         assert!(gallery.selected_ids().is_empty());
         assert_eq!(gallery.hidden_count(), 0);
+    }
+
+    #[test]
+    fn filtered_gallery_keeps_video_focus_and_local_file_selection() -> std::io::Result<()> {
+        use crate::{
+            album::{Album, PageKind, PageSource},
+            gallery_view::SortMode,
+        };
+
+        let dir = tempfile::tempdir()?;
+        for name in ["cat2.png", "cat10.mp4", "dog.webm"] {
+            std::fs::write(dir.path().join(name), [])?;
+        }
+        let album = Album::open(dir.path(), false)?;
+        let pages = album.pages();
+        let mut gallery = Gallery::new(1, 160);
+        gallery.view.sort = SortMode::NameDesc;
+        gallery.view.query = "CAT".into();
+        gallery.refresh(pages);
+        assert_eq!(gallery.view.len(pages.len()), 2);
+        assert_eq!(gallery.focused, 0);
+        let page = &pages[gallery.current(pages.len()).unwrap()];
+        assert_eq!(page.kind, PageKind::Video);
+        assert!(matches!(
+            album.source(page),
+            PageSource::File(path) if path.file_name().unwrap() == "cat10.mp4"
+        ));
+        gallery.selection(ToggleSelection, pages);
+        gallery.view.query = "dog".into();
+        gallery.refresh(pages);
+        assert_eq!(gallery.selected_ids(), &HashSet::from([page.id]));
+        assert_eq!(gallery.hidden_count(), 1);
+        Ok(())
     }
 
     #[test]

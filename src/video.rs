@@ -1,0 +1,825 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+use alhazen_core::{
+    FfmpegConfig, Player, PlayerConfig, PlayerEvent, PlayerState, Source, VideoFrame,
+    backend::{Backend, NativeBackend},
+    demux::{self, Demuxer, Metadata, Packet, StreamInfo, StreamKind},
+};
+use eframe::{
+    egui::{self, TextureId},
+    glow::{self, HasContext as _},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VideoStatus {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Ended,
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Generation {
+    media: u64,
+    seek: u64,
+}
+
+enum Selection {
+    Open(PathBuf),
+    Close,
+}
+
+#[derive(Clone, Copy)]
+enum Seek {
+    To(f64),
+    By(f64),
+}
+
+impl Seek {
+    fn followed_by(self, next: Self) -> Self {
+        match (self, next) {
+            (_, Self::To(seconds)) => Self::To(seconds),
+            (Self::To(start), Self::By(delta)) => Self::To(start + delta),
+            (Self::By(start), Self::By(delta)) => Self::By(start + delta),
+        }
+    }
+
+    fn target(self, position: Duration, duration: Option<Duration>) -> Duration {
+        let seconds = match self {
+            Self::To(seconds) => seconds,
+            Self::By(delta) => position.as_secs_f64() + delta,
+        };
+        let target = Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX);
+        duration.map_or(target, |duration| target.min(duration))
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    playing: Option<bool>,
+    seek: Option<Seek>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    bounds: (u32, u32),
+    volume: f32,
+    muted: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bounds: (1, 1),
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+struct Pixels {
+    size: [u32; 2],
+    display_size: [u32; 2],
+    bgra: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct Output {
+    status: Option<VideoStatus>,
+    position: Duration,
+    duration: Option<Duration>,
+    frame: Option<Pixels>,
+    warning: Option<String>,
+}
+
+/// One pending selection and one frame. The worker never holds this lock while doing I/O,
+/// touching the backend, or waiting for a decoder to release a file.
+#[derive(Default)]
+struct Exchange {
+    generation: Generation,
+    selection: Option<Selection>,
+    control: Control,
+    settings: Settings,
+    output: Output,
+    closed_media: u64,
+    dirty: bool,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    state: Mutex<Exchange>,
+    wake: Condvar,
+}
+
+impl Mailbox {
+    fn notify(&self, state: &mut Exchange) {
+        state.dirty = true;
+        self.wake.notify_one();
+    }
+}
+
+impl Exchange {
+    fn select(&mut self, selection: Selection, playing: bool) {
+        self.generation = Generation {
+            media: self.generation.media + 1,
+            seek: 0,
+        };
+        self.selection = Some(selection);
+        self.control = Control {
+            playing: Some(playing),
+            seek: None,
+        };
+        self.output = Output::default();
+    }
+
+    fn seek(&mut self, seek: Seek, play: bool) {
+        self.generation.seek += 1;
+        self.control.seek = Some(self.control.seek.map_or(seek, |old| old.followed_by(seek)));
+        if play {
+            self.control.playing = Some(true);
+        }
+        self.output.status = None;
+        self.output.frame = None;
+    }
+
+    /// Returns whether consumers need a repaint, not just whether the clock has advanced.
+    fn publish(&mut self, generation: Generation, sample: Output) -> bool {
+        if self.generation != generation || self.shutdown {
+            return false;
+        }
+        let repaint = sample.status.is_some() || sample.frame.is_some() || sample.warning.is_some();
+        self.output.position = sample.position;
+        self.output.duration = sample.duration;
+        if matches!(&sample.status, Some(VideoStatus::Error(_))) {
+            self.output.frame = None;
+        } else if let Some(frame) = sample.frame {
+            self.output.frame = Some(frame);
+        }
+        if let Some(status) = sample.status {
+            self.output.status = Some(status);
+        }
+        if let Some(warning) = sample.warning {
+            self.output.warning = Some(warning);
+        }
+        repaint
+    }
+}
+
+pub(crate) struct Playback {
+    ctx: egui::Context,
+    mailbox: Arc<Mailbox>,
+    selected: bool,
+    status: VideoStatus,
+    position: Duration,
+    duration: Option<Duration>,
+    warning: Option<String>,
+    texture: Option<GlowTexture>,
+    visible_size: Option<[u32; 2]>,
+}
+
+impl Playback {
+    pub(crate) fn new(ctx: egui::Context) -> io::Result<Self> {
+        let mailbox = Arc::new(Mailbox::default());
+        thread::Builder::new().name("mihari-video".into()).spawn({
+            let ctx = ctx.clone();
+            let mailbox = Arc::clone(&mailbox);
+            move || run(&mailbox, &ctx)
+        })?;
+        Ok(Self {
+            ctx,
+            mailbox,
+            selected: false,
+            status: VideoStatus::Idle,
+            position: Duration::ZERO,
+            duration: None,
+            warning: None,
+            texture: None,
+            visible_size: None,
+        })
+    }
+
+    pub(crate) fn open(&mut self, path: &Path, playing: bool) {
+        self.select(
+            Selection::Open(path.to_path_buf()),
+            playing,
+            VideoStatus::Loading,
+        );
+    }
+
+    pub(crate) fn close(&mut self) {
+        if self.selected {
+            self.select(Selection::Close, false, VideoStatus::Idle);
+        }
+    }
+
+    fn select(&mut self, selection: Selection, playing: bool, status: VideoStatus) {
+        self.selected = matches!(&selection, Selection::Open(_));
+        let mut state = self.mailbox.state.lock().unwrap();
+        state.select(selection, playing);
+        self.mailbox.notify(&mut state);
+        self.status = status;
+        self.position = Duration::ZERO;
+        self.duration = None;
+        self.warning = None;
+        self.visible_size = None;
+    }
+
+    /// The worker has dropped the player and demuxer, including any open it was probing.
+    pub(crate) fn is_closed(&self) -> bool {
+        let state = self.mailbox.state.lock().unwrap();
+        state.closed_media == state.generation.media
+    }
+
+    pub(crate) fn set_playing(&mut self, playing: bool) {
+        if playing && self.status == VideoStatus::Ended {
+            self.restart();
+        } else if self.selected {
+            let mut state = self.mailbox.state.lock().unwrap();
+            state.control.playing = Some(playing);
+            self.mailbox.notify(&mut state);
+        }
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.seek(Seek::To(0.0), true);
+    }
+
+    pub(crate) fn seek_relative(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds != 0.0 {
+            self.seek(Seek::By(seconds), false);
+        }
+    }
+
+    fn seek(&mut self, seek: Seek, play: bool) {
+        if self.selected && !matches!(self.status, VideoStatus::Error(_)) {
+            let mut state = self.mailbox.state.lock().unwrap();
+            self.position = seek.target(state.output.position, self.duration);
+            state.seek(seek, play);
+            state.output.position = self.position;
+            self.mailbox.notify(&mut state);
+            self.status = VideoStatus::Loading;
+            self.visible_size = None;
+        }
+    }
+
+    pub(crate) fn set_audio(&mut self, volume: f32, muted: bool) {
+        let mut state = self.mailbox.state.lock().unwrap();
+        let volume = volume.clamp(0.0, 1.0);
+        if (state.settings.volume, state.settings.muted) != (volume, muted) {
+            state.settings.volume = volume;
+            state.settings.muted = muted;
+            self.mailbox.notify(&mut state);
+        }
+    }
+
+    pub(crate) fn set_bounds(&mut self, size_in_points: egui::Vec2, pixels_per_point: f32) {
+        let limit = self.ctx.input(|input| input.max_texture_side) as u32;
+        let bounds = physical_bounds(size_in_points, pixels_per_point, limit);
+        let mut state = self.mailbox.state.lock().unwrap();
+        if state.settings.bounds != bounds {
+            state.settings.bounds = bounds;
+            self.mailbox.notify(&mut state);
+        }
+    }
+
+    /// Drain the latest state in `App::logic`, including when the viewport is not painting.
+    pub(crate) fn poll(&mut self) {
+        let mut state = self.mailbox.state.lock().unwrap();
+        if let Some(status) = state.output.status.take() {
+            if matches!(status, VideoStatus::Error(_)) {
+                self.visible_size = None;
+            }
+            self.status = status;
+        }
+        self.position = state.output.position;
+        self.duration = state.output.duration;
+        if let Some(warning) = state.output.warning.take() {
+            self.warning = Some(warning);
+        }
+    }
+
+    /// Only call from the root UI pass, where eframe's Glow context is current.
+    pub(crate) fn present(&mut self, frame: &mut eframe::Frame) {
+        let Some(pixels) = self.mailbox.state.lock().unwrap().output.frame.take() else {
+            return;
+        };
+        match GlowTexture::upload(&mut self.texture, frame, &pixels) {
+            Ok(()) => self.visible_size = Some(pixels.display_size),
+            Err(error) => {
+                self.close();
+                self.status = VideoStatus::Error(error);
+            }
+        }
+    }
+
+    pub(crate) fn status(&self) -> &VideoStatus {
+        &self.status
+    }
+
+    pub(crate) fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
+    }
+
+    pub(crate) fn position(&self) -> f64 {
+        self.position.as_secs_f64()
+    }
+
+    pub(crate) fn duration(&self) -> Option<f64> {
+        self.duration.map(|duration| duration.as_secs_f64())
+    }
+
+    pub(crate) fn texture(&self) -> Option<(TextureId, [u32; 2])> {
+        Some((self.texture.as_ref()?.id, self.visible_size?))
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        let mut state = self.mailbox.state.lock().unwrap();
+        state.shutdown = true;
+        self.mailbox.notify(&mut state);
+    }
+}
+
+fn physical_bounds(size_in_points: egui::Vec2, pixels_per_point: f32, limit: u32) -> (u32, u32) {
+    let physical = |points: f32| ((points * pixels_per_point).ceil() as u32).clamp(1, limit.max(1));
+    (physical(size_in_points.x), physical(size_in_points.y))
+}
+
+fn run(mailbox: &Mailbox, ctx: &egui::Context) {
+    let mut active: Option<(u64, Result<Session, String>)> = None;
+    let mut again = None;
+    loop {
+        let selection = {
+            let state = mailbox.state.lock().unwrap();
+            let mut state = if let Some(delay) = again.take() {
+                mailbox
+                    .wake
+                    .wait_timeout_while(state, delay, |state| !state.dirty)
+                    .unwrap()
+                    .0
+            } else {
+                mailbox
+                    .wake
+                    .wait_while(state, |state| !state.dirty)
+                    .unwrap()
+            };
+            if state.shutdown {
+                break;
+            }
+            state.dirty = false;
+            state
+                .selection
+                .take()
+                .map(|selection| (state.generation.media, selection))
+        };
+        if let Some((media, selection)) = selection {
+            drop(active.take());
+            let bounds = {
+                let mut state = mailbox.state.lock().unwrap();
+                if state.shutdown || state.generation.media != media {
+                    continue;
+                }
+                if matches!(&selection, Selection::Close) {
+                    state.closed_media = media;
+                }
+                state.settings.bounds
+            };
+            match selection {
+                Selection::Open(path) => active = Some((media, Session::open(path, bounds))),
+                Selection::Close => ctx.request_repaint(),
+            }
+        }
+
+        let Some((media, session)) = &mut active else {
+            continue;
+        };
+        let (generation, settings, control) = {
+            let mut state = mailbox.state.lock().unwrap();
+            if state.shutdown || state.generation.media != *media {
+                continue;
+            }
+            (
+                state.generation,
+                state.settings,
+                std::mem::take(&mut state.control),
+            )
+        };
+        let (sample, delay) = match session {
+            Ok(session) => session.tick(generation, settings, control),
+            Err(error) => (
+                Output {
+                    status: Some(VideoStatus::Error(error.clone())),
+                    ..Default::default()
+                },
+                None,
+            ),
+        };
+        if mailbox.state.lock().unwrap().publish(generation, sample) {
+            ctx.request_repaint();
+        }
+        again = delay;
+    }
+}
+
+struct Session {
+    // Field drop order matters: stop the player before waiting for the demuxer's file handle.
+    player: Player,
+    _released: FileRelease,
+    settings: Settings,
+    duration: Option<Duration>,
+    display_size: Option<[u32; 2]>,
+    last_frame: Option<Arc<[u8]>>,
+    seen_frame: bool,
+    last_status: Option<(Generation, VideoStatus)>,
+}
+
+impl Session {
+    fn open(path: PathBuf, bounds: (u32, u32)) -> Result<Self, String> {
+        let mut source = Source::File(path)
+            .open()
+            .map_err(|error| error.to_string())?;
+        let format = demux::probe(source.as_mut())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Unsupported video container".to_owned())?;
+        let source_seekable = source.is_seekable();
+        let demuxer = NativeBackend
+            .open_demuxer(format, source)
+            .map_err(|error| error.to_string())?;
+        if !demuxer
+            .streams()
+            .iter()
+            .any(|stream| stream.kind == StreamKind::Video)
+        {
+            return Err("No video track".to_owned());
+        }
+        let (sender, receiver) = mpsc::channel();
+        let released = FileRelease(receiver);
+        // alhazen may detach an I/O-blocked demux thread on drop. Observe its actual destruction
+        // before acknowledging a close, so no file operation races the open handle.
+        let player = Player::open_with_demuxer(
+            Box::new(TrackedDemuxer {
+                demuxer,
+                _released: sender,
+            }),
+            source_seekable,
+            PlayerConfig {
+                max_output_size: Some(bounds),
+                ffmpeg: FfmpegConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            duration: player.duration(),
+            display_size: player.video_size().map(|(width, height)| [width, height]),
+            player,
+            _released: released,
+            settings: Settings {
+                bounds,
+                ..Default::default()
+            },
+            last_frame: None,
+            seen_frame: false,
+            last_status: None,
+        })
+    }
+
+    fn tick(
+        &mut self,
+        generation: Generation,
+        settings: Settings,
+        control: Control,
+    ) -> (Output, Option<Duration>) {
+        if self.settings.bounds != settings.bounds {
+            self.player.set_max_output_size(Some(settings.bounds));
+        }
+        if self.settings.volume != settings.volume {
+            self.player.set_volume(settings.volume);
+        }
+        if self.settings.muted != settings.muted {
+            self.player.set_muted(settings.muted);
+        }
+        self.settings = settings;
+
+        let seek = control.seek.or_else(|| {
+            (control.playing == Some(true) && self.player.state() == PlayerState::Ended)
+                .then_some(Seek::To(0.0))
+        });
+        if let Some(seek) = seek {
+            // The backend intentionally retains its last presented picture across a seek. This
+            // snapshot is the only buffer it can return until the post-seek queue has data.
+            self.last_frame = match self.player.current_frame() {
+                Some(VideoFrame::Bgra { bgra, .. }) => Some(bgra),
+                _ => None,
+            };
+            self.player
+                .seek(seek.target(self.player.position(), self.duration));
+            self.seen_frame = false;
+        }
+        if let Some(playing) = control.playing {
+            if playing {
+                self.player.play();
+            } else {
+                self.player.pause();
+            }
+        }
+
+        let frame = match self.player.current_frame() {
+            Some(VideoFrame::Bgra {
+                width,
+                height,
+                bgra,
+                ..
+            }) if self
+                .last_frame
+                .as_ref()
+                .is_none_or(|last| !Arc::ptr_eq(last, &bgra)) =>
+            {
+                self.last_frame = Some(Arc::clone(&bgra));
+                self.seen_frame = true;
+                let size = [width, height];
+                Some(Pixels {
+                    size,
+                    display_size: self.display_size.unwrap_or(size),
+                    bgra,
+                })
+            }
+            _ => None,
+        };
+        let mut warning = None;
+        for event in self.player.events().try_iter() {
+            if let PlayerEvent::Warning(message) = event {
+                warning = Some(message);
+            }
+        }
+        let status = match self.player.state() {
+            PlayerState::Loading | PlayerState::Buffering => VideoStatus::Loading,
+            PlayerState::Playing => VideoStatus::Playing,
+            PlayerState::Paused if self.seen_frame => VideoStatus::Paused,
+            PlayerState::Paused => VideoStatus::Loading,
+            PlayerState::Ended => VideoStatus::Ended,
+            PlayerState::Error(error) => VideoStatus::Error(error.to_string()),
+        };
+        let again = match &status {
+            VideoStatus::Playing | VideoStatus::Loading => Some(Duration::from_millis(8)),
+            VideoStatus::Paused => Some(Duration::from_millis(100)),
+            _ => None,
+        };
+        let status = if self
+            .last_status
+            .as_ref()
+            .is_some_and(|(sent_gen, sent_status)| {
+                *sent_gen == generation && *sent_status == status
+            }) {
+            None
+        } else {
+            self.last_status = Some((generation, status.clone()));
+            Some(status)
+        };
+        (
+            Output {
+                status,
+                position: self.player.position(),
+                duration: self.duration,
+                frame,
+                warning,
+            },
+            again,
+        )
+    }
+}
+
+struct FileRelease(mpsc::Receiver<()>);
+
+impl Drop for FileRelease {
+    fn drop(&mut self) {
+        let _ = self.0.recv();
+    }
+}
+
+struct TrackedDemuxer {
+    demuxer: Box<dyn Demuxer>,
+    // Disconnection is observed only after `demuxer` (and its source file) have dropped.
+    _released: mpsc::Sender<()>,
+}
+
+impl Demuxer for TrackedDemuxer {
+    fn streams(&self) -> &[StreamInfo] {
+        self.demuxer.streams()
+    }
+
+    fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
+        self.demuxer.next_packet()
+    }
+
+    fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
+        self.demuxer.seek(target)
+    }
+
+    fn metadata(&self) -> Option<&Metadata> {
+        self.demuxer.metadata()
+    }
+
+    fn take_stream_update(&mut self) -> Option<StreamInfo> {
+        self.demuxer.take_stream_update()
+    }
+}
+
+/// eframe's painter owns the registered object and deletes it with a current context at exit.
+/// The app only borrows its handle to replace the pixel data, including across selection changes.
+struct GlowTexture {
+    native: glow::Texture,
+    id: TextureId,
+    storage: [u32; 2],
+    internal: u32,
+    format: u32,
+}
+
+impl GlowTexture {
+    fn formats(gl: &glow::Context) -> Result<(u32, u32), String> {
+        if !gl.version().is_embedded {
+            Ok((glow::RGBA8, glow::BGRA))
+        } else if gl.version().major >= 3 {
+            Ok((glow::RGBA8, glow::RGBA))
+        } else if gl
+            .supported_extensions()
+            .contains("GL_EXT_texture_format_BGRA8888")
+        {
+            Ok((glow::BGRA, glow::BGRA))
+        } else if gl
+            .supported_extensions()
+            .contains("GL_APPLE_texture_format_BGRA8888")
+        {
+            Ok((glow::RGBA, glow::BGRA))
+        } else {
+            Err("Video requires BGRA textures or OpenGL ES 3".to_owned())
+        }
+    }
+
+    fn upload(
+        slot: &mut Option<Self>,
+        frame: &mut eframe::Frame,
+        pixels: &Pixels,
+    ) -> Result<(), String> {
+        let gl = frame
+            .gl()
+            .ok_or_else(|| "Video requires the Glow renderer".to_owned())?;
+        // App::ui runs on the window thread with this context current.
+        let texture = match slot {
+            Some(texture) => texture,
+            None => {
+                let (internal, format) = Self::formats(gl)?;
+                let native = unsafe { gl.create_texture() }?;
+                let id = frame.register_native_glow_texture(native);
+                slot.insert(Self {
+                    native,
+                    id,
+                    storage: [0, 0],
+                    internal,
+                    format,
+                })
+            }
+        };
+        let gl = frame.gl().unwrap();
+        let [width, height] = pixels.size.map(|size| size as i32);
+        unsafe {
+            let previous = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            // egui sets UNPACK_ALIGNMENT to 1 for its own uploads, otherwise GL defaults to 4;
+            // our tightly packed BGRA rows satisfy both. Neither renderer uses unpack buffers,
+            // row-length offsets or skip parameters.
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture.native));
+            let data = glow::PixelUnpackData::Slice(Some(&pixels.bgra));
+            if texture.storage == pixels.size {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    texture.format,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+            } else {
+                if texture.storage == [0, 0] {
+                    for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
+                    }
+                    for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
+                    }
+                    if texture.format == glow::RGBA && texture.internal == glow::RGBA8 {
+                        // GLES 3 can reinterpret BGRA bytes as RGBA and swizzle at sampling time.
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_SWIZZLE_R,
+                            glow::BLUE as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_SWIZZLE_B,
+                            glow::RED as i32,
+                        );
+                    }
+                }
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    texture.internal as i32,
+                    width,
+                    height,
+                    0,
+                    texture.format,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+                texture.storage = pixels.size;
+            }
+            gl.bind_texture(glow::TEXTURE_2D, previous);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_and_seek_never_publish_a_superseded_frame_or_eof() {
+        let mut exchange = Exchange::default();
+        exchange.select(Selection::Open("first.webm".into()), true);
+        let first = exchange.generation;
+        exchange.select(Selection::Open("second.webm".into()), true);
+        let before_seek = exchange.generation;
+        exchange.seek(Seek::To(2.0), false);
+        let current = exchange.generation;
+        let sample = |byte| Output {
+            status: Some(VideoStatus::Ended),
+            frame: Some(Pixels {
+                size: [1, 1],
+                display_size: [1, 1],
+                bgra: Arc::new([byte, 0, 0, 255]),
+            }),
+            ..Default::default()
+        };
+        assert!(!exchange.publish(first, sample(10)));
+        assert!(!exchange.publish(before_seek, sample(20)));
+        assert!(exchange.output.status.is_none());
+        assert!(exchange.output.frame.is_none());
+        assert!(exchange.publish(current, sample(30)));
+        assert_eq!(exchange.output.frame.unwrap().bgra[0], 30);
+    }
+
+    #[test]
+    fn close_replaces_an_open_that_the_worker_has_not_taken() {
+        let mut exchange = Exchange::default();
+        exchange.select(Selection::Open("first.webm".into()), true);
+        exchange.select(Selection::Open("second.webm".into()), true);
+        exchange.select(Selection::Close, false);
+        assert!(matches!(exchange.selection.take(), Some(Selection::Close)));
+        assert_ne!(exchange.closed_media, exchange.generation.media);
+    }
+
+    #[test]
+    fn bounds_are_physical_pixels_and_limit_large_and_empty_views() {
+        assert_eq!(
+            physical_bounds(egui::vec2(201.25, 400.0), 1.5, 512),
+            (302, 512)
+        );
+        assert_eq!(physical_bounds(egui::Vec2::ZERO, 2.0, 4096), (1, 1));
+    }
+
+    #[test]
+    fn batched_seeks_compose_and_clamp_to_media() {
+        let duration = Some(Duration::from_secs(20));
+        let position = Duration::from_secs(7);
+        assert_eq!(Seek::By(-8.0).target(position, duration), Duration::ZERO);
+        assert_eq!(
+            Seek::To(18.0)
+                .followed_by(Seek::By(3.0))
+                .target(position, duration),
+            Duration::from_secs(20),
+        );
+        assert_eq!(
+            Seek::By(8.0)
+                .followed_by(Seek::To(3.0))
+                .target(position, duration),
+            Duration::from_secs(3),
+        );
+    }
+}

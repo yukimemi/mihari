@@ -17,7 +17,7 @@ use image::{
 };
 use jxl_oxide::integration::JxlDecoder;
 
-use crate::album::{Album, PageSource};
+use crate::album::{Album, PageKind, PageSource};
 
 const MAX_TEXTURE_SIDE: usize = 4096;
 const MAX_TEXTURE_PIXELS: u64 = 8 * 1024 * 1024;
@@ -169,7 +169,7 @@ impl Loader {
             .iter()
             .chain(pages[end..ahead].iter())
             .chain(pages[behind..start].iter().rev())
-            .find(|page| !self.cache.contains_key(&page.id))
+            .find(|page| page.kind == PageKind::Image && !self.cache.contains_key(&page.id))
         {
             self.cancelled.store(false, Ordering::Relaxed);
             let job = Job {

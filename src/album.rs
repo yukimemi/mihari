@@ -432,7 +432,7 @@ impl Album {
             return false;
         }
         self.spread_shifted =
-            ((shifted - run.start) % 2 != 0) != Self::run_has_cover(cover, run.start);
+            !(shifted - run.start).is_multiple_of(2) != Self::run_has_cover(cover, run.start);
         self.select(shifted);
         true
     }

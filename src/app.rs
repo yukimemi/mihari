@@ -125,7 +125,6 @@ enum FileMutation {
 }
 
 struct DeferredMove {
-    id: usize,
     source: Arc<Path>,
     folder: PathBuf,
     identity: Arc<same_file::Handle>,
@@ -134,7 +133,6 @@ struct DeferredMove {
 impl DeferredMove {
     fn start(self, ctx: Context) -> io::Result<RunningMove> {
         let Self {
-            id,
             source,
             folder,
             identity,
@@ -149,17 +147,11 @@ impl DeferredMove {
                 let _ = done.send(moved);
                 ctx.request_repaint();
             })?;
-        Ok(RunningMove {
-            page_id: Some(id),
-            source,
-            result,
-        })
+        Ok(RunningMove { source, result })
     }
 }
 
 struct RunningMove {
-    // An album switch discards the result, but the worker keeps its slot until it finishes.
-    page_id: Option<usize>,
     source: Arc<Path>,
     result: Receiver<io::Result<PathBuf>>,
 }
@@ -367,9 +359,6 @@ impl Viewer {
         self.album = Album::open(path, self.config.recurse)?;
         self.close_video();
         self.waiting_moves.clear();
-        if let Some(running) = &mut self.running_move {
-            running.page_id = None;
-        }
         self.saved_gallery = None;
         self.archive_prompt = None;
         self.move_prompt = None;
@@ -667,7 +656,6 @@ impl Viewer {
             }
             FileUse::Open(identity) => {
                 self.waiting_moves.push(DeferredMove {
-                    id,
                     source: Arc::from(self.album.page_by_id(id).unwrap().path.as_path()),
                     folder: self.config.move_keys[&key].clone(),
                     identity,
@@ -697,17 +685,26 @@ impl Viewer {
                     Err(io::Error::other("video move worker stopped"))
                 }
             };
-            let page_id = running.page_id;
-            self.running_move = None;
-            if let Some(id) = page_id {
-                match result {
-                    Ok(destination) => {
-                        let focus = self.gallery_focus();
-                        let removed = self.album.finish_released_move(id, destination);
+            let running = self.running_move.take().unwrap();
+            match result {
+                Ok(destination) => {
+                    let focus = self.gallery_focus();
+                    if let Some((id, removed)) = self
+                        .album
+                        .finish_released_move(&running.source, destination)
+                    {
                         self.refresh_single_move(id, removed, focus, ctx);
                     }
-                    Err(error) => self.notice = Some(format!("Move failed: {error}")),
                 }
+                Err(error)
+                    if self
+                        .album
+                        .video_pages()
+                        .any(|page| page.path == *running.source) =>
+                {
+                    self.notice = Some(format!("Move failed: {error}"));
+                }
+                Err(_) => {}
             }
         }
         if let Some(index) = self
@@ -2607,6 +2604,34 @@ mod tests {
             "new.png"
         );
         assert!(viewer.album.latest_move().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_the_same_folder_during_a_move_removes_the_stale_page() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let source = folder.path().join("1.mp4");
+        let destination = sorted.path().join("1.mp4");
+        std::fs::write(&source, b"video")?;
+        std::fs::write(folder.path().join("2.png"), b"image")?;
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        let (done, result) = mpsc::channel();
+        viewer.running_move = Some(RunningMove {
+            source: Arc::from(viewer.album.pages()[0].path.as_path()),
+            result,
+        });
+        viewer.open_path(folder.path())?;
+        std::fs::rename(&source, &destination)?;
+        done.send(Ok(destination))?;
+        viewer.finish_mutations(&ctx);
+        assert_eq!(file_name(&viewer.album.pages()[0]), "2.png");
+        assert!(viewer.album.latest_move().is_some());
         Ok(())
     }
 

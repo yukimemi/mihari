@@ -575,13 +575,19 @@ impl Album {
         Ok(())
     }
 
-    pub(crate) fn finish_released_move(&mut self, id: usize, destination: PathBuf) -> usize {
+    pub(crate) fn finish_released_move(
+        &mut self,
+        source: &Path,
+        destination: PathBuf,
+    ) -> Option<(usize, usize)> {
         let index = self
-            .page_index(id)
-            .expect("a pending move's page remains in the album");
+            .pages
+            .iter()
+            .position(|page| page.kind == PageKind::Video && page.path == source)?;
         let moved = self.remove_moved_page(index, destination);
+        let id = moved.page.id;
         self.record_move(vec![moved]);
-        index
+        Some((id, index))
     }
 
     pub(crate) fn move_selected(&mut self, ids: &HashSet<usize>, folder: &Path) -> BatchResult {

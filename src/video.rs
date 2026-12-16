@@ -559,9 +559,11 @@ fn start_open(
     if state.shutdown || state.generation.media != media {
         return Ok(());
     }
-    // One stalled file must not exhaust the budget when selected again.
+    // Reuse the single pending selection until this path's old lease releases.
+    // The new selection's startup deadline also bounds this wait.
     if state.held_files.iter().any(|file| *file.path == *path) {
-        return Err("This video is still waiting for a previous disk read".into());
+        state.selection = Some(Selection::Open(path));
+        return Ok(());
     }
     // Bound both concurrent probes and demuxers detached while blocked in OS reads.
     if state.held_files.len() >= MAX_OPEN_FILES {
@@ -635,11 +637,15 @@ impl Drop for FileLease {
     fn drop(&mut self) {
         let held = {
             let mut state = self.mailbox.state.lock().unwrap();
-            state
+            let held = state
                 .held_files
                 .iter()
                 .position(|file| file.media == self.media)
-                .map(|index| state.held_files.swap_remove(index))
+                .map(|index| state.held_files.swap_remove(index));
+            if matches!(state.selection, Some(Selection::Open(_))) {
+                self.mailbox.notify(&mut state);
+            }
+            held
         };
         drop(held);
         self.ctx.request_repaint();
@@ -1398,9 +1404,8 @@ mod tests {
         for _ in 0..MAX_OPEN_FILES {
             playback.open(old, false);
             wait_for(|| {
-                playback.poll();
-                matches!(playback.status(), VideoStatus::Error(message)
-                    if message == "This video is still waiting for a previous disk read")
+                let state = playback.mailbox.state.lock().unwrap();
+                !state.dirty && state.selection.is_some()
             });
         }
         playback.open(new, false);
@@ -1418,6 +1423,47 @@ mod tests {
         resume.send(())?;
         wait_for(|| !playback.holds_file(old));
         playback.poll();
+        assert!(matches!(
+            playback.status(),
+            VideoStatus::Paused | VideoStatus::Ended
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reselecting_a_probing_video_reopens_it_after_the_old_read_returns() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some(stop_waiting));
+        let path = Path::new("slow.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            if let Some(receiver) = gate.lock().unwrap().take() {
+                started.send(()).unwrap();
+                let _ = receiver.recv();
+                return Err("old open was superseded".into());
+            }
+            test_session(lease, TestVideo::default(), bounds)
+        })?;
+        playback.open(path, false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        playback.close();
+        playback.open(path, false);
+        wait_for(|| {
+            let state = playback.mailbox.state.lock().unwrap();
+            !state.dirty && state.selection.is_some()
+        });
+        resume.send(())?;
+        wait_for(|| {
+            playback.poll();
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .frame
+                .is_some()
+        });
         assert!(matches!(
             playback.status(),
             VideoStatus::Paused | VideoStatus::Ended

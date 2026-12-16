@@ -1,5 +1,5 @@
 preset = "github.com/yukimemi/pj-presets:base"
-applied_at = "2026-12-15T03:34:38.65253087Z"
+applied_at = "2026-12-16T03:23:21.861681957Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
@@ -8,12 +8,12 @@ version = "0.18.0"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust"
-rev = "50ca981b2d86619488d9eedd7e91da82d4b4819c"
+rev = "6f494b09e03cc8c952ee445cd3ea57da33078d32"
 version = "0.8.1"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust-gui"
-rev = "7b0c1f498c2d406e0e8287a9ccc7ed87dd614b4b"
+rev = "86a9b90fd46cc219e7c38fcc4cf51c0d0f0b4e41"
 version = "0.1.0"
 
 [files.".agents/skills/renri/SKILL.md"]
@@ -38,10 +38,10 @@ content_hash = "6516f45e93710c8a3178c88560d6467a384a8afae73b2ae27e2664ae07af2410
 content_hash = "4e2735f40c2ae61014810159a2458da2edc1646589f5f65d9f2f3d099366c9a8"
 
 [files.".github/workflows/ci.yml"]
-content_hash = "8a53e46d208f472b95504f9d3c8951b7b7daccbbb222469a87a7df93059b4289"
+content_hash = "94895efc5d708fe97051aa7f206a4f7df0ba39bba9f66a5755b0917595f12805"
 
 [files.".github/workflows/gui-release.yml"]
-content_hash = "82e2f56b4eb9d203b30afe0a78ffd899143422c33f0e87908869502b153525b6"
+content_hash = "cdc67703513fd49bdae381216055fac41ffa8d3ae38b7efb9f19230e5b011347"
 
 [files.".github/workflows/kata-apply.yml"]
 content_hash = "c47add76ce8c17a0fff04bc18d2bbd8fe8c3cd03cd93fbe24a16ec4ba162aff4"
@@ -54,7 +54,7 @@ content_hash = "8cc3225f71bba076eaee1a4f5b26cef72348dfe37e539e94a95f3544a4cea4b6
 once_applied = true
 
 [files."AGENTS.md"]
-content_hash = "bef9848722feb6ba593d7424a12619d8993eab3641ee36685fe70722d0371256"
+content_hash = "5f92f91d09a826542bb16229a7561c34badf43c3640cbdc727b27c5177277742"
 
 [files."GEMINI.md"]
 content_hash = "3670f70a2f0be4013926bab6e878b90a42ad64c17899080aef4d193b246fa390"

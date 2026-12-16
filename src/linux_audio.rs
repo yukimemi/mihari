@@ -5,6 +5,7 @@ use std::io;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,8 @@ const WAIT_MS: c_int = 20;
 const RETRY_DELAY: Duration = Duration::from_millis(2);
 const RESUME_TIMEOUT: Duration = Duration::from_millis(100);
 const STALL_TIMEOUT: Duration = Duration::from_secs(1);
+const OPEN_TIMEOUT: Duration = Duration::from_millis(750);
+static OPEN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 // Constants from ALSA's public pcm.h ABI.
 const PLAYBACK: c_int = 0;
@@ -247,6 +250,42 @@ fn check_stall(since: &mut Option<Instant>) -> io::Result<()> {
     }
 }
 
+struct OpenPermit(&'static AtomicBool);
+
+impl Drop for OpenPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn open_pcm<T: Send + 'static>(
+    in_progress: &'static AtomicBool,
+    timeout: Duration,
+    open: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    in_progress
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .map_err(|_| "ALSA PCM setup is already in progress".to_owned())?;
+    let permit = OpenPermit(in_progress);
+    // NONBLOCK does not bound plugin setup. Keep the permit with the worker
+    // until a result is received or discarded, even if the caller times out.
+    // A rendezvous channel ensures a late result is dropped by the worker,
+    // not buffered where closing it could block the caller.
+    let (sender, receiver) = mpsc::sync_channel(0);
+    let worker = thread::Builder::new()
+        .name("mihari-alsa-open".into())
+        .spawn(move || drop(sender.send((open(), permit))))
+        .map_err(|error| format!("starting ALSA PCM setup: {error}"))?;
+    drop(worker);
+    let (result, _permit) = receiver
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => "ALSA PCM setup timed out".to_owned(),
+            RecvTimeoutError::Disconnected => "ALSA PCM setup worker stopped".to_owned(),
+        })?;
+    result
+}
+
 pub(crate) struct LinuxAudio {
     pcm: Pcm,
     period: usize,
@@ -255,7 +294,7 @@ pub(crate) struct LinuxAudio {
 
 impl LinuxAudio {
     pub(crate) fn open() -> Result<Self, String> {
-        let (pcm, period) = Pcm::open(c"default")?;
+        let (pcm, period) = open_pcm(&OPEN_IN_PROGRESS, OPEN_TIMEOUT, || Pcm::open(c"default"))?;
         Ok(Self {
             pcm,
             period,
@@ -305,6 +344,55 @@ impl Drop for RunningAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_pcm_setup_times_out_and_holds_its_permit_until_cleanup() {
+        static ATTEMPT: AtomicBool = AtomicBool::new(false);
+        let wait = Duration::from_secs(2);
+        let (started, starting) = mpsc::channel();
+        let (release, stall) = mpsc::channel();
+        let (closed, closing) = mpsc::channel();
+
+        struct ReportClose(mpsc::Sender<thread::ThreadId>);
+
+        impl Drop for ReportClose {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+
+        let first = open_pcm(&ATTEMPT, Duration::from_millis(20), move || {
+            started.send(thread::current().id()).unwrap();
+            stall.recv().unwrap();
+            Ok(ReportClose(closed))
+        });
+        assert_eq!(first.err().as_deref(), Some("ALSA PCM setup timed out"));
+        let opener = starting.recv_timeout(wait).unwrap();
+
+        let (second, competing) = mpsc::channel();
+        let competitor = thread::spawn(move || {
+            second
+                .send(open_pcm(&ATTEMPT, wait * 2, || Ok(())))
+                .unwrap();
+        });
+        assert_eq!(
+            competing.recv_timeout(wait).unwrap().err().as_deref(),
+            Some("ALSA PCM setup is already in progress")
+        );
+        competitor.join().unwrap();
+
+        release.send(()).unwrap();
+        assert_eq!(closing.recv_timeout(wait).unwrap(), opener);
+        let deadline = Instant::now() + wait;
+        while ATTEMPT.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "PCM setup permit was not released"
+            );
+            thread::sleep(RETRY_DELAY);
+        }
+        assert_eq!(open_pcm(&ATTEMPT, wait, || Ok(42)), Ok(42));
+    }
 
     #[test]
     #[ignore = "requires libasound.so.2 and ALSA's null PCM"]

@@ -115,6 +115,18 @@ struct Output {
     warning: Option<String>,
 }
 
+pub(crate) enum FileUse {
+    Free,
+    Opening,
+    Open(Arc<same_file::Handle>),
+}
+
+struct HeldFile {
+    media: u64,
+    path: Arc<Path>,
+    identity: Option<Arc<same_file::Handle>>,
+}
+
 /// One pending selection and one frame. File leases can outlive the active player if
 /// alhazen detaches a demuxer stuck in an OS read.
 #[derive(Default)]
@@ -126,7 +138,7 @@ struct Exchange {
     settings: Settings,
     output: Output,
     read_deadline: Option<Instant>,
-    held_files: Vec<(u64, Arc<Path>)>,
+    held_files: Vec<HeldFile>,
     dirty: bool,
     shutdown: bool,
 }
@@ -285,7 +297,22 @@ impl Playback {
             .unwrap()
             .held_files
             .iter()
-            .any(|(_, held)| &**held == path)
+            .any(|file| file.path.as_ref() == path)
+    }
+
+    pub(crate) fn file_use(&self, path: &Path) -> FileUse {
+        let state = self.mailbox.state.lock().unwrap();
+        match state
+            .held_files
+            .iter()
+            .find(|file| file.path.as_ref() == path)
+        {
+            Some(file) => file
+                .identity
+                .clone()
+                .map_or(FileUse::Opening, FileUse::Open),
+            None => FileUse::Free,
+        }
     }
 
     pub(crate) fn set_playing(&mut self, playing: bool) {
@@ -533,7 +560,7 @@ fn start_open(
         return Ok(());
     }
     // One stalled file must not exhaust the budget when selected again.
-    if state.held_files.iter().any(|(_, held)| **held == *path) {
+    if state.held_files.iter().any(|file| *file.path == *path) {
         return Err("This video is still waiting for a previous disk read".into());
     }
     // Bound both concurrent probes and demuxers detached while blocked in OS reads.
@@ -542,7 +569,11 @@ fn start_open(
     }
     let bounds = state.settings.bounds;
     let path = Arc::<Path>::from(path);
-    state.held_files.push((media, Arc::clone(&path)));
+    state.held_files.push(HeldFile {
+        media,
+        path: Arc::clone(&path),
+        identity: None,
+    });
     drop(state);
     let lease = FileLease {
         mailbox: Arc::clone(mailbox),
@@ -581,6 +612,17 @@ impl FileLease {
         !state.shutdown && state.generation.media == self.media
     }
 
+    fn set_identity(&self, identity: &Arc<same_file::Handle>) {
+        let mut state = self.mailbox.state.lock().unwrap();
+        if let Some(file) = state
+            .held_files
+            .iter_mut()
+            .find(|file| file.media == self.media)
+        {
+            file.identity = Some(Arc::clone(identity));
+        }
+    }
+
     fn set_read_deadline(&self, deadline: Option<Instant>) {
         let mut state = self.mailbox.state.lock().unwrap();
         if state.generation.media == self.media {
@@ -591,12 +633,15 @@ impl FileLease {
 
 impl Drop for FileLease {
     fn drop(&mut self) {
-        self.mailbox
-            .state
-            .lock()
-            .unwrap()
-            .held_files
-            .retain(|(media, _)| *media != self.media);
+        let held = {
+            let mut state = self.mailbox.state.lock().unwrap();
+            state
+                .held_files
+                .iter()
+                .position(|file| file.media == self.media)
+                .map(|index| state.held_files.swap_remove(index))
+        };
+        drop(held);
         self.ctx.request_repaint();
     }
 }
@@ -824,40 +869,42 @@ fn decode_bounds((width, height): (u32, u32), rotation: Rotation) -> (u32, u32) 
     }
 }
 
-struct VideoFile {
-    file: File,
-    len: u64,
-    path: Arc<Path>,
-}
-
 // The demuxer and its factory share one open file and cursor. The demux thread
 // replaces demuxers sequentially, never reading the old one after a rewind.
 #[derive(Clone)]
-struct LocalVideoSource(Arc<VideoFile>);
+struct LocalVideoSource {
+    file: Arc<same_file::Handle>,
+    len: u64,
+    path: Arc<Path>,
+}
 
 impl LocalVideoSource {
     fn open(path: Arc<Path>) -> io::Result<Self> {
         let file = File::open(&*path)?;
         let len = file.metadata()?.len();
-        Ok(Self(Arc::new(VideoFile { file, len, path })))
+        Ok(Self {
+            file: Arc::new(same_file::Handle::from_file(file)?),
+            len,
+            path,
+        })
     }
 }
 
 impl io::Read for LocalVideoSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (&self.0.file).read(buf)
+        self.file.as_file().read(buf)
     }
 }
 
 impl io::Seek for LocalVideoSource {
     fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        (&self.0.file).seek(pos)
+        self.file.as_file().seek(pos)
     }
 }
 
 impl MediaSource for LocalVideoSource {
     fn byte_len(&self) -> Option<u64> {
-        Some(self.0.len)
+        Some(self.len)
     }
     fn is_seekable(&self) -> bool {
         true
@@ -869,13 +916,14 @@ impl MediaSource for LocalVideoSource {
         true
     }
     fn description(&self) -> String {
-        self.0.path.display().to_string()
+        self.path.display().to_string()
     }
 }
 
 fn open_video(lease: FileLease) -> Result<(impl Demuxer, Rotation), String> {
     let mut source =
         LocalVideoSource::open(Arc::clone(&lease.path)).map_err(|error| error.to_string())?;
+    lease.set_identity(&source.file);
     let format = demux::probe(&mut source)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Unsupported video container".to_owned())?;

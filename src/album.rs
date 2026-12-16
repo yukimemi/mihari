@@ -572,11 +572,16 @@ impl Album {
         let folder = self.prepare_destination(folder)?;
         let moved = self.move_page(index, &folder)?;
         self.record_move(vec![moved]);
-        if !self.video_indices.is_empty() {
-            self.rebuild_video_indices();
-        }
-        self.select(self.active - usize::from(index < self.active));
         Ok(())
+    }
+
+    pub(crate) fn finish_released_move(&mut self, id: usize, destination: PathBuf) -> usize {
+        let index = self
+            .page_index(id)
+            .expect("a pending move's page remains in the album");
+        let moved = self.remove_moved_page(index, destination);
+        self.record_move(vec![moved]);
+        index
     }
 
     pub(crate) fn move_selected(&mut self, ids: &HashSet<usize>, folder: &Path) -> BatchResult {
@@ -598,9 +603,6 @@ impl Album {
                 Ok(moved) => {
                     result.ids.push(moved.page.id);
                     moves.push(moved);
-                    if index < self.active {
-                        self.active -= 1;
-                    }
                 }
                 Err(error) => {
                     failures += 1;
@@ -610,10 +612,6 @@ impl Album {
         }
         if !moves.is_empty() {
             self.record_move(moves);
-            if !self.video_indices.is_empty() {
-                self.rebuild_video_indices();
-            }
-            self.select(self.active);
         }
         result.error = batch_error(result.error, failures);
         result
@@ -626,20 +624,20 @@ impl Album {
                 "ZIP archives are read-only",
             ));
         }
-        fs::create_dir_all(folder)?;
-        folder.canonicalize()
+        prepare_destination(folder)
     }
 
     fn move_page(&mut self, index: usize, folder: &Path) -> io::Result<Move> {
-        let page = &self.pages[index];
-        let destination = folder.join(page.path.file_name().unwrap());
-        move_file(&page.path, &destination).map_err(|error| file_error(&page.path, error))?;
+        let destination = move_to_folder(&self.pages[index].path, folder, None)?;
+        Ok(self.remove_moved_page(index, destination))
+    }
+
+    fn remove_moved_page(&mut self, index: usize, destination: PathBuf) -> Move {
+        let page = self.pages.remove(index);
         self.jump_back.retain(|&id| id != page.id);
         self.jump_forward.retain(|&id| id != page.id);
-        Ok(Move {
-            page: self.pages.remove(index),
-            destination,
-        })
+        self.active -= usize::from(index < self.active);
+        Move { page, destination }
     }
 
     fn record_move(&mut self, moves: Vec<Move>) {
@@ -648,6 +646,10 @@ impl Album {
             moves,
         });
         self.next_move_id += 1;
+        if !self.video_indices.is_empty() {
+            self.rebuild_video_indices();
+        }
+        self.select(self.active);
     }
 
     pub(crate) fn latest_move(&self) -> Option<usize> {
@@ -680,7 +682,7 @@ impl Album {
         let mut first = None;
         let had_selection = !self.pages.is_empty();
         while let Some(moved) = batch.moves.pop() {
-            match move_file(&moved.destination, &moved.page.path) {
+            match move_file(&moved.destination, &moved.page.path, None) {
                 Ok(()) => {
                     let index = self.pages.partition_point(|page| page.id < moved.page.id);
                     first.get_or_insert(index);
@@ -755,25 +757,92 @@ pub(crate) fn compare_names(a: &Path, b: &Path) -> Ordering {
     natord::compare_ignore_case(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
 }
 
-fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
+fn prepare_destination(folder: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    folder.canonicalize()
+}
+
+pub(crate) fn move_released_video(
+    source: &Path,
+    folder: &Path,
+    original: &same_file::Handle,
+) -> io::Result<PathBuf> {
+    let folder = prepare_destination(folder)?;
+    move_to_folder(source, &folder, Some(original))
+}
+
+fn move_to_folder(
+    source: &Path,
+    folder: &Path,
+    original: Option<&same_file::Handle>,
+) -> io::Result<PathBuf> {
+    let destination = folder.join(source.file_name().unwrap());
+    move_file(source, &destination, original).map_err(|error| file_error(source, error))?;
+    Ok(destination)
+}
+
+fn checked_move_source(
+    source: &Path,
+    original: &same_file::Handle,
+) -> io::Result<same_file::Handle> {
+    let changed = || io::Error::other("file changed while waiting");
+    let metadata = fs::symlink_metadata(source).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => changed(),
+        _ => error,
+    })?;
+    if !metadata.is_file() {
+        return Err(changed());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Do not follow a symlink or block on a FIFO swapped in after symlink_metadata.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let current = same_file::Handle::from_file(options.open(source)?)?;
+    if &current != original {
+        return Err(changed());
+    }
+    Ok(current)
+}
+
+fn move_file(
+    source: &Path,
+    destination: &Path,
+    original: Option<&same_file::Handle>,
+) -> io::Result<()> {
     if source == destination {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
             "the source is already in the destination folder",
         ));
     }
+    let checked = original
+        .map(|original| checked_move_source(source, original))
+        .transpose()?;
     match renamore::rename_exclusive(source, destination) {
         Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
         result => return result,
     }
 
-    let mut input = File::open(source)?;
-    let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?;
-    io::copy(&mut input, temp.as_file_mut())?;
-    #[cfg(unix)]
-    temp.as_file()
-        .set_permissions(input.metadata()?.permissions())?;
-    drop(input);
+    let temp = {
+        let unchecked;
+        let mut input = if let Some(checked) = &checked {
+            checked.as_file()
+        } else {
+            unchecked = File::open(source)?;
+            &unchecked
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?;
+        io::copy(&mut input, temp.as_file_mut())?;
+        #[cfg(unix)]
+        temp.as_file()
+            .set_permissions(input.metadata()?.permissions())?;
+        temp
+    };
+    drop(checked);
     temp.as_file().sync_all()?;
     drop(
         temp.persist_noclobber(destination)
@@ -781,7 +850,14 @@ fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
     );
 
     // If deletion fails, leave the complete destination copy and the album unchanged.
-    fs::remove_file(source).map_err(|error| {
+    let remove_source = || {
+        if let Some(original) = original {
+            // Copying and publishing can take a while; don't delete a replacement.
+            checked_move_source(source, original)?;
+        }
+        fs::remove_file(source)
+    };
+    remove_source().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(

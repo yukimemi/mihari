@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    album::{ARCHIVE_EXTENSIONS, Album, EXTENSIONS, Page},
+    album::{ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EXTENSIONS, Page},
     config::{Config, Direction},
     desktop::Desktop,
     dimensions::DimensionLoader,
@@ -52,7 +52,8 @@ struct Slideshow {
     on_top: bool,
 }
 
-struct NextArchivePrompt {
+struct ArchivePrompt {
+    direction: ArchiveDirection,
     path: PathBuf,
     shown_at: Option<u64>,
 }
@@ -128,7 +129,7 @@ pub(crate) struct Viewer {
     thumbnail_size: usize,
     help: bool,
     help_scroll: HelpScroll,
-    next_archive: Option<NextArchivePrompt>,
+    archive_prompt: Option<ArchivePrompt>,
     move_prompt: Option<MovePrompt>,
     notice: Option<String>,
     status: String,
@@ -157,7 +158,7 @@ impl Viewer {
             gallery: None,
             saved_gallery: None,
             thumbnail_size,
-            next_archive: None,
+            archive_prompt: None,
             move_prompt: None,
             notice: None,
             status: String::new(),
@@ -222,9 +223,17 @@ impl Viewer {
         self.status.push_str("  ·  ? help");
     }
 
-    fn open(&mut self, ctx: &Context, frame: &eframe::Frame, folder: bool) -> io::Result<()> {
+    fn open(
+        &mut self,
+        ctx: &Context,
+        frame: Option<&eframe::Frame>,
+        folder: bool,
+    ) -> io::Result<()> {
         self.stop_slideshow(ctx);
-        let mut dialog = rfd::FileDialog::new().set_parent(frame);
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(frame) = frame {
+            dialog = dialog.set_parent(frame);
+        }
         if let Some(dir) = self.album.current_directory() {
             dialog = dialog.set_directory(dir);
         }
@@ -250,6 +259,7 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.saved_gallery = None;
+        self.archive_prompt = None;
         self.move_prompt = None;
         self.loader.clear();
         self.thumbs.clear();
@@ -257,8 +267,27 @@ impl Viewer {
         Ok(())
     }
 
-    fn show_next_archive_prompt(&mut self, ctx: &Context) {
-        let Some(prompt) = &mut self.next_archive else {
+    fn prompt_adjacent_archive(&mut self, direction: ArchiveDirection) {
+        match self.album.adjacent_archive(direction) {
+            Ok(path) => {
+                self.archive_prompt = path.map(|path| ArchivePrompt {
+                    direction,
+                    path,
+                    shown_at: None,
+                });
+            }
+            Err(error) => {
+                let label = match direction {
+                    ArchiveDirection::Previous => "previous",
+                    ArchiveDirection::Next => "next",
+                };
+                self.notice = Some(format!("Finding {label} archive failed: {error}"));
+            }
+        }
+    }
+
+    fn show_archive_prompt(&mut self, ctx: &Context) {
+        let Some(prompt) = &mut self.archive_prompt else {
             return;
         };
         let frame = ctx.cumulative_frame_nr();
@@ -277,14 +306,28 @@ impl Viewer {
                 )
             });
         });
+        let (id, heading, question, confirm_label) = match prompt.direction {
+            ArchiveDirection::Previous => (
+                "previous_archive",
+                "Start of archive",
+                "Open the previous file?",
+                "Open previous file",
+            ),
+            ArchiveDirection::Next => (
+                "next_archive",
+                "End of archive",
+                "Open the next file?",
+                "Open next file",
+            ),
+        };
         let name = prompt.path.file_name().unwrap_or(prompt.path.as_os_str());
-        let modal = egui::Modal::new(egui::Id::unique("next_archive")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
             ui.set_max_width(320.);
-            ui.heading("End of archive");
-            ui.label("Open the next file?");
+            ui.heading(heading);
+            ui.label(question);
             ui.label(name.to_string_lossy());
             ui.horizontal(|ui| {
-                let open = ui.button("Open next file");
+                let open = ui.button(confirm_label);
                 let cancel = ui.button("Cancel");
                 if cancel.clicked() {
                     ui.close();
@@ -300,9 +343,9 @@ impl Viewer {
             .inner
         });
         if modal.should_close() {
-            self.next_archive = None;
+            self.archive_prompt = None;
         } else if modal.inner
-            && let Some(prompt) = self.next_archive.take()
+            && let Some(prompt) = self.archive_prompt.take()
         {
             self.stop_slideshow(ctx);
             if let Err(error) = self.open_path(&prompt.path) {
@@ -426,7 +469,13 @@ impl Viewer {
         });
     }
 
-    fn key(&mut self, action: Action, repeat: bool, ctx: &Context, frame: &eframe::Frame) -> bool {
+    fn key(
+        &mut self,
+        action: Action,
+        repeat: bool,
+        ctx: &Context,
+        frame: Option<&eframe::Frame>,
+    ) -> bool {
         let g_pending = std::mem::take(&mut self.g_pending);
         match action {
             Action::Quit => {
@@ -456,21 +505,15 @@ impl Viewer {
                 self.album.select(visible.start - 1);
                 self.album.select(self.visible().start);
             }
+            Action::Previous if !repeat => {
+                self.prompt_adjacent_archive(ArchiveDirection::Previous);
+                return false;
+            }
             Action::Next if visible.end < self.album.pages().len() => {
                 self.album.select(visible.end)
             }
             Action::Next if !repeat => {
-                match self.album.next_archive() {
-                    Ok(path) => {
-                        self.next_archive = path.map(|path| NextArchivePrompt {
-                            path,
-                            shown_at: None,
-                        });
-                    }
-                    Err(error) => {
-                        self.notice = Some(format!("Finding next archive failed: {error}"))
-                    }
-                }
+                self.prompt_adjacent_archive(ArchiveDirection::Next);
                 return false;
             }
             Action::ShiftSpreadBackward | Action::ShiftSpreadForward if self.spread => {
@@ -953,7 +996,7 @@ impl Viewer {
         };
         let pages = self.album.pages();
         if self.help
-            || self.next_archive.is_some()
+            || self.archive_prompt.is_some()
             || visible.len() == pages.len()
             || pages[visible.clone()]
                 .iter()
@@ -1273,6 +1316,59 @@ impl Viewer {
                 });
         });
     }
+
+    fn step_logic(&mut self, ctx: &Context, frame: Option<&eframe::Frame>) {
+        let mut changed = false;
+        while let Some(message) = self.desktop.poll() {
+            self.notice = Some(message);
+        }
+        if self.archive_prompt.is_none() && self.move_prompt.is_none() {
+            let events = ctx.input(|input| input.events.clone());
+            let copy_key = has_copy_key(&events);
+            let mut copied = false;
+            for event in &events {
+                // Let TextEdit process this frame's input before committing or cancelling.
+                if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
+                    break;
+                }
+                if self.help && self.help_scroll.handle(event) {
+                    continue;
+                }
+                if let Some(action) = ImageAction::from_event(event) {
+                    if !self.help
+                        && !(matches!(event, egui::Event::Copy) && copy_key)
+                        && !(action == ImageAction::CopyImage && copied)
+                    {
+                        self.image_action(action);
+                        copied |= action == ImageAction::CopyImage;
+                    }
+                } else if self.gallery.is_some() {
+                    if let Some(action) = GalleryAction::from_event(event) {
+                        self.gallery_key(action, ctx);
+                    }
+                } else if let Some((action, repeat)) = Action::from_event(event) {
+                    changed |= self.key(action, repeat, ctx, frame);
+                }
+                if !self.help {
+                    self.help_scroll = HelpScroll::default();
+                }
+                if self.archive_prompt.is_some() || self.move_prompt.is_some() {
+                    break;
+                }
+            }
+        }
+        if self.gallery.is_some() {
+            self.update_preview(ctx);
+            return;
+        }
+        let visible = self.visible();
+        self.loader
+            .update(ctx, &self.album, visible.clone(), self.config.preload);
+        changed |= self.tick(ctx, visible);
+        if changed {
+            self.refresh_status(ctx);
+        }
+    }
 }
 
 struct HelpSection {
@@ -1338,60 +1434,11 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        let mut changed = false;
-        while let Some(message) = self.desktop.poll() {
-            self.notice = Some(message);
-        }
-        if self.next_archive.is_none() && self.move_prompt.is_none() {
-            let events = ctx.input(|input| input.events.clone());
-            let copy_key = has_copy_key(&events);
-            let mut copied = false;
-            for event in &events {
-                // Let TextEdit process this frame's input before committing or cancelling.
-                if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
-                    break;
-                }
-                if self.help && self.help_scroll.handle(event) {
-                    continue;
-                }
-                if let Some(action) = ImageAction::from_event(event) {
-                    if !self.help
-                        && !(matches!(event, egui::Event::Copy) && copy_key)
-                        && !(action == ImageAction::CopyImage && copied)
-                    {
-                        self.image_action(action);
-                        copied |= action == ImageAction::CopyImage;
-                    }
-                } else if self.gallery.is_some() {
-                    if let Some(action) = GalleryAction::from_event(event) {
-                        self.gallery_key(action, ctx);
-                    }
-                } else if let Some((action, repeat)) = Action::from_event(event) {
-                    changed |= self.key(action, repeat, ctx, frame);
-                }
-                if !self.help {
-                    self.help_scroll = HelpScroll::default();
-                }
-                if self.next_archive.is_some() || self.move_prompt.is_some() {
-                    break;
-                }
-            }
-        }
-        if self.gallery.is_some() {
-            self.update_preview(ctx);
-            return;
-        }
-        let visible = self.visible();
-        self.loader
-            .update(ctx, &self.album, visible.clone(), self.config.preload);
-        changed |= self.tick(ctx, visible);
-        if changed {
-            self.refresh_status(ctx);
-        }
+        self.step_logic(ctx, Some(frame));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.show_next_archive_prompt(ui.ctx());
+        self.show_archive_prompt(ui.ctx());
         self.show_move_prompt(ui.ctx());
         let rect = ui.max_rect();
         let bottom = (rect.bottom() - 26.).max(rect.top());
@@ -1832,6 +1879,207 @@ mod tests {
         assert!(!gallery.is_searching());
         assert_eq!(gallery.view.query, "beta");
         assert_eq!(gallery.current(2), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_boundary_prompts_cover_previous_and_next_paths() -> anyhow::Result<()> {
+        use std::{fs::File, io::Write as _};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let dir = tempfile::tempdir()?;
+        let write_archive = |name: &str, pages: &[&str]| -> anyhow::Result<PathBuf> {
+            let path = dir.path().join(name);
+            let mut zip = ZipWriter::new(File::create(&path)?);
+            for page in pages {
+                zip.start_file(*page, SimpleFileOptions::default())?;
+                zip.write_all(b"P6\n1 1\n255\n\x11\x22\x33")?;
+            }
+            drop(zip.finish()?);
+            Ok(path.canonicalize()?)
+        };
+
+        let vol1 = write_archive("vol1.zip", &["v1_1.ppm", "v1_2.ppm"])?;
+        let vol2 = write_archive(
+            "vol2.cbz",
+            &["v2_1.ppm", "v2_2.ppm", "v2_3.ppm", "v2_4.ppm"],
+        )?;
+        let vol10 = write_archive("vol10.zip", &["v10_1.ppm", "v10_2.ppm"])?;
+
+        let key_down = |key: egui::Key, repeat: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key_up = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tap = |key: egui::Key| vec![key_down(key, false), key_up(key)];
+        let step = |ctx: &Context, viewer: &mut Viewer, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                viewer.step_logic(ui.ctx(), None);
+                viewer.show_archive_prompt(ui.ctx());
+            })
+            .textures_delta
+            .clear();
+        };
+        let current_archive = |viewer: &Viewer| match viewer.album.source(&viewer.album.pages()[0])
+        {
+            crate::album::PageSource::Archive { archive, .. } => archive.path().to_path_buf(),
+            crate::album::PageSource::File(_) => panic!("expected an archive album"),
+        };
+
+        let ctx = Context::default();
+        let config = Config {
+            spread: true,
+            cover: false,
+            ..Config::default()
+        };
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(&vol2, false)?, config)?;
+        assert_eq!(current_archive(&viewer), vol2);
+
+        // Move to second spread, then hold k back to the first spread: reaching start and
+        // continuing to hold the key (repeat) must not open the prompt.
+        step(&ctx, &mut viewer, tap(egui::Key::L));
+        assert_eq!(viewer.visible(), 2..4);
+        step(&ctx, &mut viewer, vec![key_down(egui::Key::K, false)]);
+        assert_eq!(viewer.visible(), 0..2);
+        assert_eq!(viewer.album.active(), 0);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, vec![key_down(egui::Key::K, true)]);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, vec![key_up(egui::Key::K)]);
+
+        // Select the second page of the first spread and press h again: prompt opens without
+        // changing the selected page, and Escape cancels while preserving both file and page.
+        step(&ctx, &mut viewer, tap(egui::Key::Tab));
+        assert_eq!(viewer.album.active(), 1);
+        step(
+            &ctx,
+            &mut viewer,
+            vec![
+                key_down(egui::Key::H, false),
+                key_up(egui::Key::H),
+                key_down(egui::Key::Enter, false),
+            ],
+        );
+        let prompt = viewer.archive_prompt.as_ref().expect("previous prompt");
+        assert_eq!(prompt.direction, ArchiveDirection::Previous);
+        assert_eq!(prompt.path, vol1);
+        assert_eq!(viewer.album.active(), 1);
+
+        // Repeated Enter or viewer navigation keys while modal is open must not confirm or move.
+        step(
+            &ctx,
+            &mut viewer,
+            vec![
+                key_down(egui::Key::L, false),
+                key_up(egui::Key::L),
+                key_down(egui::Key::Enter, true),
+            ],
+        );
+        assert!(viewer.archive_prompt.is_some());
+        assert_eq!(current_archive(&viewer), vol2);
+        assert_eq!(viewer.album.active(), 1);
+        step(&ctx, &mut viewer, vec![key_up(egui::Key::Enter)]);
+
+        // Cancel preserves current archive and selected second page of the first spread.
+        step(&ctx, &mut viewer, tap(egui::Key::Escape));
+        assert!(viewer.archive_prompt.is_none());
+        assert_eq!(current_archive(&viewer), vol2);
+        assert_eq!(viewer.album.active(), 1);
+
+        // Open previous prompt again with k (and Enter in the same frame must be ignored).
+        viewer.slideshow = Some(Slideshow {
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            on_top: false,
+        });
+        step(
+            &ctx,
+            &mut viewer,
+            vec![
+                key_down(egui::Key::K, false),
+                key_up(egui::Key::K),
+                key_down(egui::Key::Enter, false),
+                key_up(egui::Key::Enter),
+            ],
+        );
+        assert!(viewer.archive_prompt.is_some());
+        assert_eq!(current_archive(&viewer), vol2);
+        assert!(!viewer.tick(&ctx, viewer.visible()));
+        assert_eq!(viewer.album.active(), 1);
+
+        // Confirm on the next frame opens vol1 at its first page and stops slideshow.
+        step(&ctx, &mut viewer, tap(egui::Key::Enter));
+        assert!(viewer.archive_prompt.is_none());
+        assert!(viewer.slideshow.is_none());
+        assert_eq!(current_archive(&viewer), vol1);
+        assert_eq!(viewer.album.active(), 0);
+
+        // No previous archive on vol1: pressing h/k at start shows no prompt and keeps page.
+        step(&ctx, &mut viewer, tap(egui::Key::Tab));
+        assert_eq!(viewer.album.active(), 1);
+        step(&ctx, &mut viewer, tap(egui::Key::H));
+        assert!(viewer.archive_prompt.is_none());
+        assert_eq!(current_archive(&viewer), vol1);
+        assert_eq!(viewer.album.active(), 1);
+
+        // Single-page mode: reaching page 0 from page 1 must not prompt, next press prompts.
+        viewer.spread = false;
+        viewer.open_path(&vol10)?;
+        viewer.album.select(1);
+        step(&ctx, &mut viewer, tap(egui::Key::H));
+        assert_eq!(viewer.album.active(), 0);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, tap(egui::Key::H));
+        let prompt = viewer.archive_prompt.as_ref().expect("previous from vol10");
+        assert_eq!(prompt.direction, ArchiveDirection::Previous);
+        assert_eq!(prompt.path, vol2);
+        step(&ctx, &mut viewer, tap(egui::Key::Enter));
+        assert_eq!(current_archive(&viewer), vol2);
+        assert_eq!(viewer.album.active(), 0);
+
+        // End-of-archive regression: reaching last page does not prompt; repeat does not prompt;
+        // non-repeat prompts next; cancel stays; confirm opens vol10 at page 0; none after vol10.
+        viewer.album.select(2);
+        step(&ctx, &mut viewer, vec![key_down(egui::Key::J, false)]);
+        assert_eq!(viewer.album.active(), 3);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, vec![key_down(egui::Key::J, true)]);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, vec![key_up(egui::Key::J)]);
+        step(&ctx, &mut viewer, tap(egui::Key::J));
+        let prompt = viewer.archive_prompt.as_ref().expect("next prompt");
+        assert_eq!(prompt.direction, ArchiveDirection::Next);
+        assert_eq!(prompt.path, vol10);
+        step(&ctx, &mut viewer, tap(egui::Key::Escape));
+        assert!(viewer.archive_prompt.is_none());
+        assert_eq!(current_archive(&viewer), vol2);
+        assert_eq!(viewer.album.active(), 3);
+        step(&ctx, &mut viewer, tap(egui::Key::L));
+        assert!(viewer.archive_prompt.is_some());
+        step(&ctx, &mut viewer, tap(egui::Key::Enter));
+        assert!(viewer.archive_prompt.is_none());
+        assert_eq!(current_archive(&viewer), vol10);
+        assert_eq!(viewer.album.active(), 0);
+        step(&ctx, &mut viewer, tap(egui::Key::J));
+        assert_eq!(viewer.album.active(), 1);
+        assert!(viewer.archive_prompt.is_none());
+        step(&ctx, &mut viewer, tap(egui::Key::J));
+        assert!(viewer.archive_prompt.is_none());
+        assert_eq!(current_archive(&viewer), vol10);
+        assert_eq!(viewer.album.active(), 1);
+
         Ok(())
     }
 }

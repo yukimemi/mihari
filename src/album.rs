@@ -20,6 +20,12 @@ pub(crate) struct Page {
     pub(crate) path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveDirection {
+    Previous,
+    Next,
+}
+
 #[derive(Clone)]
 pub(crate) enum PageSource {
     File(PathBuf),
@@ -165,26 +171,33 @@ impl Album {
         })
     }
 
-    pub(crate) fn next_archive(&self) -> io::Result<Option<PathBuf>> {
+    pub(crate) fn adjacent_archive(
+        &self,
+        direction: ArchiveDirection,
+    ) -> io::Result<Option<PathBuf>> {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
+        let target = match direction {
+            ArchiveDirection::Previous => Ordering::Less,
+            ArchiveDirection::Next => Ordering::Greater,
+        };
         let directory = archive.path.parent().unwrap();
-        let mut next: Option<PathBuf> = None;
+        let mut adjacent: Option<PathBuf> = None;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = PathBuf::from(entry.file_name());
             if has_extension(&name, ARCHIVE_EXTENSIONS)
-                && compare_names(&name, &archive.path).is_gt()
-                && next
+                && compare_names(&name, &archive.path) == target
+                && adjacent
                     .as_ref()
-                    .is_none_or(|candidate| compare_names(&name, candidate).is_lt())
+                    .is_none_or(|candidate| compare_names(&name, candidate) == target.reverse())
                 && entry.file_type()?.is_file()
             {
-                next = Some(name);
+                adjacent = Some(name);
             }
         }
-        Ok(next.map(|name| directory.join(name)))
+        Ok(adjacent.map(|name| directory.join(name)))
     }
 
     pub(crate) fn current_directory(&self) -> Option<&Path> {
@@ -781,5 +794,67 @@ mod tests {
         );
         assert_eq!(a.active(), 0);
         assert_eq!(a.undo_batch().error.unwrap().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn adjacent_archive_follows_natural_order_and_ignores_non_archives() {
+        use std::io::Write as _;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_archive = |name: &str| {
+            let path = dir.path().join(name);
+            let mut zip = ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file("01.ppm", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"P6\n1 1\n255\n\x11\x22\x33").unwrap();
+            drop(zip.finish().unwrap());
+            path.canonicalize().unwrap()
+        };
+
+        let vol1 = write_archive("vol1.zip");
+        let vol2 = write_archive("vol2.cbz");
+        let vol10 = write_archive("vol10.CBZ");
+        fs::write(dir.path().join("vol0.png"), []).unwrap();
+        fs::write(dir.path().join("vol3.txt"), []).unwrap();
+        fs::create_dir(dir.path().join("vol0.zip")).unwrap();
+        fs::create_dir(dir.path().join("vol3.cbz")).unwrap();
+
+        let first = Album::open(&vol1, false).unwrap();
+        assert_eq!(
+            first.adjacent_archive(ArchiveDirection::Previous).unwrap(),
+            None
+        );
+        assert_eq!(
+            first.adjacent_archive(ArchiveDirection::Next).unwrap(),
+            Some(vol2.clone())
+        );
+
+        let middle = Album::open(&vol2, false).unwrap();
+        assert_eq!(
+            middle.adjacent_archive(ArchiveDirection::Previous).unwrap(),
+            Some(vol1.clone())
+        );
+        assert_eq!(
+            middle.adjacent_archive(ArchiveDirection::Next).unwrap(),
+            Some(vol10.clone())
+        );
+
+        let last = Album::open(&vol10, false).unwrap();
+        assert_eq!(
+            last.adjacent_archive(ArchiveDirection::Previous).unwrap(),
+            Some(vol2)
+        );
+        assert_eq!(last.adjacent_archive(ArchiveDirection::Next).unwrap(), None);
+
+        let folder = Album::open(dir.path(), false).unwrap();
+        assert_eq!(
+            folder.adjacent_archive(ArchiveDirection::Previous).unwrap(),
+            None
+        );
+        assert_eq!(
+            folder.adjacent_archive(ArchiveDirection::Next).unwrap(),
+            None
+        );
     }
 }

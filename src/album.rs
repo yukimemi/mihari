@@ -93,11 +93,7 @@ impl Archive {
 struct Move {
     page: Page,
     destination: PathBuf,
-}
-
-struct MoveBatch {
-    id: usize,
-    moves: Vec<Move>,
+    index: usize,
 }
 
 #[derive(Default)]
@@ -123,8 +119,7 @@ pub(crate) struct Album {
     archive: Option<Arc<Archive>>,
     active: usize,
     spread_shifted: bool,
-    history: Vec<MoveBatch>,
-    next_move_id: usize,
+    history: Vec<Vec<Move>>,
     jump_back: Vec<usize>,
     jump_forward: Vec<usize>,
 }
@@ -325,18 +320,6 @@ impl Album {
 
     pub(crate) fn active(&self) -> usize {
         self.active
-    }
-
-    pub(crate) fn page_by_id(&self, id: usize) -> Option<&Page> {
-        self.page_index(id).map(|index| &self.pages[index])
-    }
-
-    fn page_index(&self, id: usize) -> Option<usize> {
-        if self.is_archive() {
-            self.pages.iter().position(|page| page.id == id)
-        } else {
-            self.pages.binary_search_by_key(&id, |page| page.id).ok()
-        }
     }
 
     pub(crate) fn video_pages(&self) -> impl Iterator<Item = &Page> {
@@ -542,56 +525,29 @@ impl Album {
 
     pub(crate) fn move_active(&mut self, folder: &Path) -> io::Result<()> {
         let index = self.active;
-        if self.pages.get(index).is_none() {
+        let Some(page) = self.pages.get(index) else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
-                "no active file to move",
+                "no active image to move",
+            ));
+        };
+        if page.kind == PageKind::Video {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "videos cannot be moved",
             ));
         }
-        self.move_one_at(index, folder)
-    }
-
-    pub(crate) fn move_by_id(&mut self, id: usize, folder: &Path) -> io::Result<usize> {
-        if self
-            .pages
-            .get(self.active)
-            .is_some_and(|page| page.id == id)
-        {
-            let index = self.active;
-            self.move_active(folder)?;
-            return Ok(index);
-        }
-        let index = self
-            .page_index(id)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "file is no longer in the album"))?;
-        self.move_one_at(index, folder)?;
-        Ok(index)
-    }
-
-    fn move_one_at(&mut self, index: usize, folder: &Path) -> io::Result<()> {
         let folder = self.prepare_destination(folder)?;
         let moved = self.move_page(index, &folder)?;
-        self.record_move(vec![moved]);
+        self.history.push(vec![moved]);
+        self.refresh_video_indices();
+        self.select(index);
         Ok(())
     }
 
-    pub(crate) fn finish_released_move(
-        &mut self,
-        source: &Path,
-        destination: PathBuf,
-    ) -> Option<(usize, usize)> {
-        let index = self
-            .pages
-            .iter()
-            .position(|page| page.kind == PageKind::Video && page.path == source)?;
-        let moved = self.remove_moved_page(index, destination);
-        let id = moved.page.id;
-        self.record_move(vec![moved]);
-        Some((id, index))
-    }
-
     pub(crate) fn move_selected(&mut self, ids: &HashSet<usize>, folder: &Path) -> BatchResult {
-        let Some(last) = self.pages.iter().rposition(|page| ids.contains(&page.id)) else {
+        let selected_image = |page: &Page| page.kind == PageKind::Image && ids.contains(&page.id);
+        let Some(last) = self.pages.iter().rposition(selected_image) else {
             return BatchResult::default();
         };
         let folder = match self.prepare_destination(folder) {
@@ -602,13 +558,16 @@ impl Album {
         let mut moves = Vec::new();
         let mut failures = 0;
         for index in (0..=last).rev() {
-            if !ids.contains(&self.pages[index].id) {
+            if !selected_image(&self.pages[index]) {
                 continue;
             }
             match self.move_page(index, &folder) {
                 Ok(moved) => {
                     result.ids.push(moved.page.id);
                     moves.push(moved);
+                    if index < self.active {
+                        self.active -= 1;
+                    }
                 }
                 Err(error) => {
                     failures += 1;
@@ -617,7 +576,9 @@ impl Album {
             }
         }
         if !moves.is_empty() {
-            self.record_move(moves);
+            self.history.push(moves);
+            self.refresh_video_indices();
+            self.select(self.active);
         }
         result.error = batch_error(result.error, failures);
         result
@@ -630,73 +591,44 @@ impl Album {
                 "ZIP archives are read-only",
             ));
         }
-        prepare_destination(folder)
+        fs::create_dir_all(folder)?;
+        folder.canonicalize()
     }
 
     fn move_page(&mut self, index: usize, folder: &Path) -> io::Result<Move> {
-        let destination = move_to_folder(&self.pages[index].path, folder, None)?;
-        Ok(self.remove_moved_page(index, destination))
-    }
-
-    fn remove_moved_page(&mut self, index: usize, destination: PathBuf) -> Move {
-        let page = self.pages.remove(index);
+        let page = &self.pages[index];
+        let destination = folder.join(page.path.file_name().unwrap());
+        move_file(&page.path, &destination).map_err(|error| file_error(&page.path, error))?;
         self.jump_back.retain(|&id| id != page.id);
         self.jump_forward.retain(|&id| id != page.id);
-        self.active -= usize::from(index < self.active);
-        Move { page, destination }
+        Ok(Move {
+            page: self.pages.remove(index),
+            destination,
+            index,
+        })
     }
 
-    fn record_move(&mut self, moves: Vec<Move>) {
-        self.history.push(MoveBatch {
-            id: self.next_move_id,
-            moves,
-        });
-        self.next_move_id += 1;
+    fn refresh_video_indices(&mut self) {
         if !self.video_indices.is_empty() {
             self.rebuild_video_indices();
         }
-        self.select(self.active);
     }
 
-    pub(crate) fn latest_move(&self) -> Option<usize> {
-        self.history.last().map(|batch| batch.id)
-    }
-
-    fn move_batch_index(&self, id: usize) -> Option<usize> {
-        self.history
-            .binary_search_by_key(&id, |batch| batch.id)
-            .ok()
-    }
-
-    pub(crate) fn undo_sources(
-        &self,
-        id: Option<usize>,
-    ) -> impl Iterator<Item = (&Path, PageKind)> {
-        id.and_then(|id| self.move_batch_index(id))
-            .into_iter()
-            .flat_map(move |index| &self.history[index].moves)
-            .map(|moved| (moved.destination.as_path(), moved.page.kind))
-    }
-
-    pub(crate) fn undo_batch(&mut self, id: Option<usize>, select_restored: bool) -> BatchResult {
-        let Some(batch_index) = id.and_then(|id| self.move_batch_index(id)) else {
+    pub(crate) fn undo_batch(&mut self) -> BatchResult {
+        let Some(mut batch) = self.history.pop() else {
             return BatchResult::failed(io::Error::new(ErrorKind::NotFound, "no move to undo"));
         };
-        let batch = &mut self.history[batch_index];
         let mut result = BatchResult::default();
         let mut pending = Vec::new();
         let mut first = None;
-        let had_selection = !self.pages.is_empty();
-        while let Some(moved) = batch.moves.pop() {
-            match move_file(&moved.destination, &moved.page.path, None) {
+        while let Some(moved) = batch.pop() {
+            match move_file(&moved.destination, &moved.page.path) {
                 Ok(()) => {
-                    let index = self.pages.partition_point(|page| page.id < moved.page.id);
+                    // Lower original indices that failed to restore are still absent.
+                    let index = moved.index - pending.len();
                     first.get_or_insert(index);
                     result.ids.push(moved.page.id);
                     self.pages.insert(index, moved.page);
-                    if had_selection && index <= self.active {
-                        self.active += 1;
-                    }
                 }
                 Err(error) => {
                     result
@@ -707,17 +639,13 @@ impl Album {
             }
         }
         result.error = batch_error(result.error, pending.len());
-        if pending.is_empty() {
-            self.history.remove(batch_index);
-        } else {
+        if !pending.is_empty() {
             pending.reverse();
-            batch.moves = pending;
+            self.history.push(pending);
         }
         if let Some(index) = first {
-            self.rebuild_video_indices();
-            if select_restored {
-                self.active = index;
-            }
+            self.refresh_video_indices();
+            self.active = index;
         }
         result
     }
@@ -763,92 +691,25 @@ pub(crate) fn compare_names(a: &Path, b: &Path) -> Ordering {
     natord::compare_ignore_case(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
 }
 
-fn prepare_destination(folder: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(folder)?;
-    folder.canonicalize()
-}
-
-pub(crate) fn move_released_video(
-    source: &Path,
-    folder: &Path,
-    original: &same_file::Handle,
-) -> io::Result<PathBuf> {
-    let folder = prepare_destination(folder)?;
-    move_to_folder(source, &folder, Some(original))
-}
-
-fn move_to_folder(
-    source: &Path,
-    folder: &Path,
-    original: Option<&same_file::Handle>,
-) -> io::Result<PathBuf> {
-    let destination = folder.join(source.file_name().unwrap());
-    move_file(source, &destination, original).map_err(|error| file_error(source, error))?;
-    Ok(destination)
-}
-
-fn checked_move_source(
-    source: &Path,
-    original: &same_file::Handle,
-) -> io::Result<same_file::Handle> {
-    let changed = || io::Error::other("file changed while waiting");
-    let metadata = fs::symlink_metadata(source).map_err(|error| match error.kind() {
-        ErrorKind::NotFound => changed(),
-        _ => error,
-    })?;
-    if !metadata.is_file() {
-        return Err(changed());
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Do not follow a symlink or block on a FIFO swapped in after symlink_metadata.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let current = same_file::Handle::from_file(options.open(source)?)?;
-    if &current != original {
-        return Err(changed());
-    }
-    Ok(current)
-}
-
-fn move_file(
-    source: &Path,
-    destination: &Path,
-    original: Option<&same_file::Handle>,
-) -> io::Result<()> {
+fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
     if source == destination {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
             "the source is already in the destination folder",
         ));
     }
-    let checked = original
-        .map(|original| checked_move_source(source, original))
-        .transpose()?;
     match renamore::rename_exclusive(source, destination) {
         Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
         result => return result,
     }
 
-    let temp = {
-        let unchecked;
-        let mut input = if let Some(checked) = &checked {
-            checked.as_file()
-        } else {
-            unchecked = File::open(source)?;
-            &unchecked
-        };
-        let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?;
-        io::copy(&mut input, temp.as_file_mut())?;
-        #[cfg(unix)]
-        temp.as_file()
-            .set_permissions(input.metadata()?.permissions())?;
-        temp
-    };
-    drop(checked);
+    let mut input = File::open(source)?;
+    let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?;
+    io::copy(&mut input, temp.as_file_mut())?;
+    #[cfg(unix)]
+    temp.as_file()
+        .set_permissions(input.metadata()?.permissions())?;
+    drop(input);
     temp.as_file().sync_all()?;
     drop(
         temp.persist_noclobber(destination)
@@ -856,14 +717,7 @@ fn move_file(
     );
 
     // If deletion fails, leave the complete destination copy and the album unchanged.
-    let remove_source = || {
-        if let Some(original) = original {
-            // Copying and publishing can take a while; don't delete a replacement.
-            checked_move_source(source, original)?;
-        }
-        fs::remove_file(source)
-    };
-    remove_source().map_err(|error| {
+    fs::remove_file(source).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -1054,24 +908,46 @@ mod tests {
     }
 
     #[test]
-    fn moving_and_restoring_video_updates_image_run_boundaries() {
+    fn only_images_move_and_undo_updates_mixed_spread_boundaries() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["1.png", "2.mov", "3.png"] {
+        for name in ["1.png", "2.mov", "3.png", "4.png"] {
             fs::write(dir.path().join(name), []).unwrap();
         }
-        let mut album = Album::open(&dir.path().join("2.mov"), false).unwrap();
+        let video = dir.path().join("2.mov");
+        let sorted = dir.path().join("sorted");
+        let mut album = Album::open(&video, false).unwrap();
         let video_id = album.pages()[album.active()].id;
-        assert_eq!(album.visible(true, false), 1..2);
-        let moved = album.move_selected(&HashSet::from([video_id]), &dir.path().join("sorted"));
-        assert_eq!(moved.ids, [video_id]);
+        let image_id = album.pages()[0].id;
+        assert_eq!(
+            album.move_active(&sorted).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let moved = album.move_selected(&HashSet::from([video_id]), &sorted);
+        assert!(moved.ids.is_empty());
         assert!(moved.error.is_none());
-        assert_eq!(album.visible(true, false), 0..2);
-        let undone = album.undo_batch(album.latest_move(), true);
-        assert_eq!(undone.ids, [video_id]);
-        assert!(undone.error.is_none());
-        assert_eq!(album.visible(true, false), 1..2);
-        album.select(0);
+        assert!(!sorted.exists());
+        assert_eq!(
+            album.undo_batch().error.unwrap().kind(),
+            ErrorKind::NotFound
+        );
+
+        let moved = album.move_selected(&HashSet::from([image_id, video_id]), &sorted);
+        assert_eq!(moved.ids, [image_id]);
+        assert!(moved.error.is_none());
+        assert!(sorted.join("1.png").is_file());
+        assert!(video.is_file());
+        assert!(!sorted.join("2.mov").exists());
         assert_eq!(album.visible(true, false), 0..1);
+        album.select(1);
+        assert_eq!(album.visible(true, false), 1..3);
+
+        let undone = album.undo_batch();
+        assert_eq!(undone.ids, [image_id]);
+        assert!(undone.error.is_none());
+        assert!(dir.path().join("1.png").is_file());
+        assert_eq!(album.visible(true, false), 0..1);
+        album.select(2);
+        assert_eq!(album.visible(true, false), 2..4);
     }
 
     #[test]
@@ -1145,7 +1021,7 @@ mod tests {
         assert_eq!(a.active(), 0);
         assert!(a.traverse_jumps(true, false, false));
         assert_eq!(a.pages()[a.active()].path.file_name().unwrap(), "4.png");
-        let undone = a.undo_batch(a.latest_move(), true);
+        let undone = a.undo_batch();
         assert_eq!(undone.ids.len(), 1);
         assert!(undone.error.is_none());
         assert_eq!(a.active(), 2);
@@ -1188,7 +1064,7 @@ mod tests {
         assert!(!dir.path().join("1.png").exists());
         assert!(!dir.path().join("4.png").exists());
 
-        let result = a.undo_batch(a.latest_move(), true);
+        let result = a.undo_batch();
         assert_eq!(result.ids, [original[1], original[4]]);
         assert!(result.error.is_none());
         assert_eq!(
@@ -1198,45 +1074,7 @@ mod tests {
         assert_eq!(a.active(), 1);
         assert_eq!(fs::read(dir.path().join("1.png")).unwrap(), [1]);
         assert_eq!(fs::read(dir.path().join("4.png")).unwrap(), [4]);
-        assert_eq!(
-            a.undo_batch(a.latest_move(), true).error.unwrap().kind(),
-            ErrorKind::NotFound
-        );
-    }
-
-    #[test]
-    fn delayed_undo_restores_its_own_batch_after_a_new_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let sorted = dir.path().join("sorted");
-        for name in ["1.png", "2.mp4", "3.png"] {
-            fs::write(dir.path().join(name), []).unwrap();
-        }
-        let mut album = Album::open(dir.path(), false).unwrap();
-        album.select(1);
-        album.move_active(&sorted).unwrap();
-        let pending = album.latest_move();
-        album.select(0);
-        album.move_active(&sorted).unwrap();
-
-        let undone = album.undo_batch(pending, false);
-        assert!(undone.error.is_none());
-        assert!(dir.path().join("2.mp4").exists());
-        assert!(sorted.join("1.png").exists());
-        assert_eq!(
-            album.pages()[album.active()].path.file_name().unwrap(),
-            "3.png"
-        );
-
-        let undone = album.undo_batch(album.latest_move(), true);
-        assert!(undone.error.is_none());
-        assert_eq!(
-            album
-                .pages()
-                .iter()
-                .map(|page| page.path.file_name().unwrap().to_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["1.png", "2.mp4", "3.png"]
-        );
+        assert_eq!(a.undo_batch().error.unwrap().kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -1257,7 +1095,7 @@ mod tests {
         fs::write(dir.path().join("0.png"), [99]).unwrap();
         fs::write(dir.path().join("5.png"), [99]).unwrap();
 
-        let result = a.undo_batch(a.latest_move(), true);
+        let result = a.undo_batch();
         assert_eq!(result.ids, [original[2]]);
         assert_eq!(result.error.unwrap().kind(), ErrorKind::AlreadyExists);
         assert_eq!(
@@ -1272,7 +1110,7 @@ mod tests {
         );
         assert_eq!(a.active(), 1);
         fs::remove_file(dir.path().join("5.png")).unwrap();
-        let result = a.undo_batch(a.latest_move(), true);
+        let result = a.undo_batch();
         assert_eq!(result.ids, [original[5]]);
         assert!(result.error.is_some());
         assert_eq!(
@@ -1287,7 +1125,7 @@ mod tests {
             ]
         );
         fs::remove_file(dir.path().join("0.png")).unwrap();
-        let result = a.undo_batch(a.latest_move(), true);
+        let result = a.undo_batch();
         assert_eq!(result.ids, [original[0]]);
         assert!(result.error.is_none());
         assert_eq!(
@@ -1295,10 +1133,7 @@ mod tests {
             original
         );
         assert_eq!(a.active(), 0);
-        assert_eq!(
-            a.undo_batch(a.latest_move(), true).error.unwrap().kind(),
-            ErrorKind::NotFound
-        );
+        assert_eq!(a.undo_batch().error.unwrap().kind(), ErrorKind::NotFound);
     }
 
     #[test]

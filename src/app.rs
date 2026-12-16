@@ -4,11 +4,6 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -20,7 +15,6 @@ use eframe::egui::{
 use crate::{
     album::{
         ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EXTENSIONS, Page, PageKind, VIDEO_EXTENSIONS,
-        move_released_video,
     },
     config::{Config, Direction},
     desktop::Desktop,
@@ -29,7 +23,7 @@ use crate::{
     input::{Action, ImageAction, VideoAction, has_copy_key},
     loader::Loader,
     thumbnail::ThumbnailLoader,
-    video::{FileUse, Playback, VideoStatus},
+    video::{Playback, VideoStatus},
     video_rotation::Rotation,
 };
 
@@ -116,44 +110,8 @@ struct MovePrompt {
     destination: PathBuf,
     ids: HashSet<usize>,
     hidden: usize,
+    skipped_videos: usize,
     shown_at: Option<u64>,
-}
-
-enum FileMutation {
-    Active { id: usize, key: char },
-    Undo(Option<usize>),
-}
-
-struct DeferredMove {
-    source: Arc<Path>,
-    folder: PathBuf,
-    identity: Arc<same_file::Handle>,
-}
-
-impl DeferredMove {
-    fn start(self, ctx: Context) -> io::Result<RunningMove> {
-        let Self {
-            source,
-            folder,
-            identity,
-        } = self;
-        let (done, result) = mpsc::channel();
-        let path = Arc::clone(&source);
-        thread::Builder::new()
-            .name("mihari-video-move".into())
-            .spawn(move || {
-                let moved = move_released_video(&path, &folder, &identity);
-                drop(identity);
-                let _ = done.send(moved);
-                ctx.request_repaint();
-            })?;
-        Ok(RunningMove { source, result })
-    }
-}
-
-struct RunningMove {
-    source: Arc<Path>,
-    result: Receiver<io::Result<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -210,8 +168,6 @@ pub(crate) struct Viewer {
     video_id: Option<usize>,
     video_playing: bool,
     volume: u8,
-    waiting_moves: Vec<DeferredMove>,
-    running_move: Option<RunningMove>,
     show_name: bool,
     show_resolution: bool,
     config: Config,
@@ -245,8 +201,6 @@ impl Viewer {
             video_id: None,
             video_playing: false,
             volume: 100,
-            waiting_moves: Vec::new(),
-            running_move: None,
             show_name: false,
             show_resolution: false,
             spread: config.spread,
@@ -358,7 +312,6 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.close_video();
-        self.waiting_moves.clear();
         self.saved_gallery = None;
         self.archive_prompt = None;
         self.move_prompt = None;
@@ -479,12 +432,18 @@ impl Viewer {
             });
         });
         let modal = egui::Modal::new(egui::Id::unique("move_selection")).show(ctx, |ui| {
-            ui.heading("Move selected files?");
+            ui.heading("Move selected images?");
             ui.label(format!(
-                "{} files ({} hidden by filter)",
-                prompt.ids.len(),
+                "{} selected ({} hidden by filter)",
+                prompt.ids.len() + prompt.skipped_videos,
                 prompt.hidden
             ));
+            if prompt.skipped_videos != 0 {
+                ui.label(format!(
+                    "{} video(s) will be skipped",
+                    prompt.skipped_videos
+                ));
+            }
             ui.label(prompt.destination.display().to_string());
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
@@ -503,7 +462,7 @@ impl Viewer {
             self.move_prompt = None;
         } else if modal.inner {
             let prompt = self.move_prompt.take().unwrap();
-            self.move_selection(prompt, ctx, Playback::file_use);
+            self.move_selection(prompt, ctx);
         } else {
             return;
         }
@@ -537,22 +496,8 @@ impl Viewer {
         self.refresh_status(ctx);
     }
 
-    fn move_selection(
-        &mut self,
-        mut prompt: MovePrompt,
-        ctx: &Context,
-        file_use: impl Fn(&Playback, &Path) -> FileUse,
-    ) {
-        let count = prompt.ids.len();
-        for page in self.album.video_pages() {
-            if prompt.ids.contains(&page.id)
-                && (self.move_pending(&page.path)
-                    || !matches!(file_use(&self.video, &page.path), FileUse::Free))
-            {
-                prompt.ids.remove(&page.id);
-            }
-        }
-        let busy = count - prompt.ids.len();
+    fn move_selection(&mut self, prompt: MovePrompt, ctx: &Context) {
+        use std::fmt::Write as _;
         let mut focus = self.gallery_focus();
         let leading = focus.map_or(&[][..], |(index, _)| &self.album.pages()[..index]);
         let leading_ids: HashSet<_> = leading.iter().map(|page| page.id).collect();
@@ -565,183 +510,26 @@ impl Viewer {
                 .count();
         }
         self.refresh_after_move(&result.ids, focus, ctx);
-        self.notice = Some(match (busy, result.error) {
-            (0, None) => format!("Moved {}  ·  u to undo", result.ids.len()),
-            (0, Some(error)) => format!("Moved {}/{}: {error}", result.ids.len(), count),
-            (_, None) => format!(
-                "Moved {}/{}: {busy} video file(s) busy; retry later",
-                result.ids.len(),
-                count
-            ),
-            (_, Some(error)) => format!(
-                "Moved {}/{}: {busy} video file(s) busy; retry later; {error}",
-                result.ids.len(),
-                count
-            ),
-        });
+        let mut notice = if let Some(error) = result.error {
+            format!("Moved {}/{}: {error}", result.ids.len(), prompt.ids.len())
+        } else {
+            format!("Moved {}  ·  u to undo", result.ids.len())
+        };
+        if prompt.skipped_videos != 0 {
+            let _ = write!(notice, "  ·  Skipped {} video(s)", prompt.skipped_videos);
+        }
+        self.notice = Some(notice);
     }
 
-    fn undo_move(
-        &mut self,
-        batch: Option<usize>,
-        ctx: &Context,
-        file_use: impl Fn(&Playback, &Path) -> FileUse,
-    ) {
-        if self
-            .video_id
-            .and_then(|id| self.album.page_by_id(id))
-            .is_some_and(|page| {
-                self.album
-                    .undo_sources(batch)
-                    .any(|(path, _)| path == page.path)
-            })
-        {
-            self.close_video();
-        }
-        if self.album.undo_sources(batch).any(|(path, kind)| {
-            kind == PageKind::Video
-                && (self.move_pending(path)
-                    || !matches!(file_use(&self.video, path), FileUse::Free))
-        }) {
-            self.notice =
-                Some("Undo is busy: a video file is still in use. Retry when released.".into());
-            return;
-        }
+    fn undo_move(&mut self, ctx: &Context) {
         let focus = self.gallery_focus();
-        let result = self.album.undo_batch(batch, true);
+        let result = self.album.undo_batch();
         self.refresh_after_move(&result.ids, focus, ctx);
         self.notice = Some(if let Some(error) = result.error {
             format!("Undo restored {}: {error}", result.ids.len())
         } else {
             format!("Restored {}", result.ids.len())
         });
-    }
-
-    fn queue_mutation(&mut self, mutation: FileMutation, ctx: &Context) {
-        self.request_mutation(mutation, ctx, Playback::file_use);
-    }
-
-    fn request_mutation(
-        &mut self,
-        mutation: FileMutation,
-        ctx: &Context,
-        file_use: impl Fn(&Playback, &Path) -> FileUse,
-    ) {
-        self.stop_slideshow(ctx);
-        let (id, key) = match mutation {
-            FileMutation::Active { id, key } => (id, key),
-            FileMutation::Undo(batch) => return self.undo_move(batch, ctx, file_use),
-        };
-        let Some(page) = self.album.page_by_id(id) else {
-            self.notice = Some("Move failed: file is no longer in the album".into());
-            return;
-        };
-        if self.move_pending(&page.path) {
-            self.notice = Some("A move is already pending for this video".into());
-            return;
-        }
-        let mut usage = if page.kind == PageKind::Video {
-            file_use(&self.video, &page.path)
-        } else {
-            FileUse::Free
-        };
-        if matches!(usage, FileUse::Free) && self.video_id == Some(id) {
-            // Cancel an unclaimed open, then look again in case the worker claimed it.
-            self.close_video();
-            usage = file_use(&self.video, &self.album.page_by_id(id).unwrap().path);
-        }
-        match usage {
-            FileUse::Opening => {
-                self.notice = Some("Video file is still opening; retry the move later".into());
-            }
-            FileUse::Open(identity) => {
-                self.waiting_moves.push(DeferredMove {
-                    source: Arc::from(self.album.page_by_id(id).unwrap().path.as_path()),
-                    folder: self.config.move_keys[&key].clone(),
-                    identity,
-                });
-                if self.video_id == Some(id) {
-                    self.close_video();
-                }
-                self.notice = Some("Video move queued until the file is released".into());
-                ctx.request_repaint();
-            }
-            FileUse::Free => {
-                let focus = self.gallery_focus();
-                match self.album.move_by_id(id, &self.config.move_keys[&key]) {
-                    Ok(removed) => self.refresh_single_move(id, removed, focus, ctx),
-                    Err(error) => self.notice = Some(format!("Move failed: {error}")),
-                }
-            }
-        }
-    }
-
-    fn finish_mutations(&mut self, ctx: &Context) {
-        if let Some(running) = &self.running_move {
-            let result = match running.result.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    Err(io::Error::other("video move worker stopped"))
-                }
-            };
-            let running = self.running_move.take().unwrap();
-            match result {
-                Ok(destination) => {
-                    let focus = self.gallery_focus();
-                    if let Some((id, removed)) = self
-                        .album
-                        .finish_released_move(&running.source, destination)
-                    {
-                        self.refresh_single_move(id, removed, focus, ctx);
-                    }
-                }
-                Err(error)
-                    if self
-                        .album
-                        .video_pages()
-                        .any(|page| page.path == *running.source) =>
-                {
-                    self.notice = Some(format!("Move failed: {error}"));
-                }
-                Err(_) => {}
-            }
-        }
-        if let Some(index) = self
-            .waiting_moves
-            .iter()
-            .position(|pending| !self.video.holds_file(&pending.source))
-        {
-            match self.waiting_moves.remove(index).start(ctx.clone()) {
-                Ok(running) => self.running_move = Some(running),
-                Err(error) => {
-                    self.notice = Some(format!("Could not start video move: {error}"));
-                    ctx.request_repaint();
-                }
-            }
-        }
-    }
-
-    fn refresh_single_move(
-        &mut self,
-        id: usize,
-        removed: usize,
-        focus: Option<(usize, usize)>,
-        ctx: &Context,
-    ) {
-        let focus = focus.map(|(index, id)| (index - usize::from(removed < index), id));
-        self.refresh_after_move(&[id], focus, ctx);
-        self.notice = Some("Moved  ·  u to undo".into());
-    }
-
-    fn move_pending(&self, path: &Path) -> bool {
-        self.running_move
-            .as_ref()
-            .is_some_and(|running| running.source.as_ref() == path)
-            || self
-                .waiting_moves
-                .iter()
-                .any(|pending| pending.source.as_ref() == path)
     }
 
     fn close_video(&mut self) {
@@ -756,7 +544,7 @@ impl Viewer {
             self.album
                 .pages()
                 .get(self.album.active())
-                .filter(|page| page.kind == PageKind::Video && !self.move_pending(&page.path))
+                .filter(|page| page.kind == PageKind::Video)
         } else {
             None
         };
@@ -912,10 +700,25 @@ impl Viewer {
             }
             Action::Move(key) => {
                 if let Some(page) = self.album.pages().get(self.album.active()) {
-                    self.queue_mutation(FileMutation::Active { id: page.id, key }, ctx);
+                    let id = page.id;
+                    if page.kind == PageKind::Video {
+                        self.notice = Some("Videos cannot be moved".into());
+                    } else {
+                        self.stop_slideshow(ctx);
+                        match self.album.move_active(&self.config.move_keys[&key]) {
+                            Ok(()) => {
+                                self.refresh_after_move(&[id], None, ctx);
+                                self.notice = Some("Moved  ·  u to undo".into());
+                            }
+                            Err(error) => self.notice = Some(format!("Move failed: {error}")),
+                        }
+                    }
                 }
             }
-            Action::Undo => self.queue_mutation(FileMutation::Undo(self.album.latest_move()), ctx),
+            Action::Undo => {
+                self.stop_slideshow(ctx);
+                self.undo_move(ctx);
+            }
             Action::Slideshow if self.slideshow.is_some() => self.stop_slideshow(ctx),
             Action::Slideshow if !visible.is_empty() => {
                 self.slideshow = Some(Slideshow {
@@ -1019,19 +822,31 @@ impl Viewer {
                 } else if self.album.is_archive() {
                     self.notice = Some("ZIP archives are read-only".to_owned());
                 } else if let Some(destination) = self.config.move_keys.get(&key) {
-                    self.move_prompt = Some(MovePrompt {
-                        destination: destination.clone(),
-                        ids: gallery.selected_ids().clone(),
-                        hidden: gallery.hidden_count(),
-                        shown_at: None,
-                    });
+                    let mut ids = gallery.selected_ids().clone();
+                    for page in self.album.video_pages() {
+                        ids.remove(&page.id);
+                    }
+                    let skipped_videos = gallery.selected_ids().len() - ids.len();
+                    if ids.is_empty() {
+                        self.notice = Some(format!(
+                            "No images selected  ·  Skipped {skipped_videos} video(s)"
+                        ));
+                    } else {
+                        self.move_prompt = Some(MovePrompt {
+                            destination: destination.clone(),
+                            ids,
+                            hidden: gallery.hidden_count(),
+                            skipped_videos,
+                            shown_at: None,
+                        });
+                    }
                 } else {
                     self.notice = Some(format!("No move destination configured for Alt+{key}"));
                 }
                 return;
             }
             GalleryAction::Undo => {
-                self.queue_mutation(FileMutation::Undo(self.album.latest_move()), ctx);
+                self.undo_move(ctx);
                 return;
             }
             GalleryAction::Open if gallery.current(total).is_none() => return,
@@ -1385,10 +1200,8 @@ impl Viewer {
         }
     }
 
-    fn paint_video(&self, painter: &Painter, canvas: Rect, page: &Page) {
-        if self.move_pending(&page.path) {
-            centered(painter, canvas, "Moving video file…");
-        } else if let VideoStatus::Error(error) = self.video.status() {
+    fn paint_video(&self, painter: &Painter, canvas: Rect) {
+        if let VideoStatus::Error(error) = self.video.status() {
             let text = painter.layout(
                 format!("Video could not be played\n{error}"),
                 FontId::proportional(14.),
@@ -1478,7 +1291,7 @@ impl Viewer {
                 canvas,
                 "No files  ·  o to open a file  ·  O to open a folder",
             ),
-            [page] if page.kind == PageKind::Video => self.paint_video(painter, canvas, page),
+            [page] if page.kind == PageKind::Video => self.paint_video(painter, canvas),
             [page] => Self::paint_page(painter, canvas, self.loader.get(page.id)),
             [first, second] => {
                 let (left, right) = match self.direction {
@@ -1702,11 +1515,18 @@ impl Viewer {
         } else if keys.is_empty() {
             moves.note = Some("No move destinations configured.");
         } else {
-            moves.rows.insert(0, (keys.into(), if gallery.is_some() {
-                "Move selected files, including hidden ones; confirm with Move files (Tab, Enter) or cancel (Esc)"
-            } else {
-                "Move the active file"
-            }.into()));
+            moves.rows.insert(
+                0,
+                (
+                    keys.into(),
+                    if gallery.is_some() {
+                        "Move selected images, including hidden ones; videos are skipped"
+                    } else {
+                        "Move the active image"
+                    }
+                    .into(),
+                ),
+            );
         }
         sections.push(moves);
         if gallery.is_some() {
@@ -1800,8 +1620,6 @@ impl Viewer {
                 self.notice = Some(warning);
             }
         }
-        self.finish_mutations(ctx);
-        self.sync_video();
 
         let mut changed = false;
         while let Some(message) = self.desktop.poll() {
@@ -2380,348 +2198,42 @@ mod tests {
         Ok(())
     }
 
-    fn finish_deferred_moves(viewer: &mut Viewer, ctx: &Context) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            viewer.finish_mutations(ctx);
-            if viewer.running_move.is_none() && viewer.waiting_moves.is_empty() {
-                return;
-            }
-            assert!(Instant::now() < deadline, "deferred move did not finish");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     #[test]
-    fn unrelated_image_move_and_undo_proceed_while_video_move_waits() -> anyhow::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        for (name, content) in [("1.mp4", b'v'), ("2.png", b'i'), ("3.png", b'j')] {
-            std::fs::write(folder.path().join(name), [content])?;
-        }
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let video = &viewer.album.pages()[0];
-        let held = video.path.clone();
-        let original = Arc::new(same_file::Handle::from_path(&held)?);
-        let file_use = |_: &Playback, path: &Path| {
-            if path == held {
-                FileUse::Open(Arc::clone(&original))
-            } else {
-                FileUse::Free
-            }
-        };
-        let id = video.id;
-        viewer.request_mutation(FileMutation::Active { id, key: '1' }, &ctx, file_use);
-        // A retry must not bypass the queued operation, even once the player is free.
-        viewer.queue_mutation(FileMutation::Active { id, key: '1' }, &ctx);
-        assert!(
-            viewer
-                .notice
-                .as_deref()
-                .unwrap()
-                .contains("already pending")
-        );
-        assert!(held.exists());
-        assert!(!sorted.path().join("1.mp4").exists());
-
-        viewer.album.select(1);
-        let image = viewer.album.pages()[1].id;
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: image,
-                key: '1',
-            },
-            &ctx,
-            file_use,
-        );
-        assert!(!folder.path().join("2.png").exists());
-        assert_eq!(std::fs::read(sorted.path().join("2.png"))?, [b'i']);
-        viewer.request_mutation(
-            FileMutation::Undo(viewer.album.latest_move()),
-            &ctx,
-            file_use,
-        );
-        assert_eq!(std::fs::read(folder.path().join("2.png"))?, [b'i']);
-        assert!(!sorted.path().join("2.png").exists());
-        assert!(held.exists());
-
-        viewer.album.select(2);
-        finish_deferred_moves(&mut viewer, &ctx);
-        assert!(!held.exists());
-        assert_eq!(std::fs::read(sorted.path().join("1.mp4"))?, [b'v']);
-        assert_eq!(
-            file_name(&viewer.album.pages()[viewer.album.active()]),
-            "3.png"
-        );
-        viewer.queue_mutation(FileMutation::Undo(viewer.album.latest_move()), &ctx);
-        assert_eq!(std::fs::read(&held)?, [b'v']);
-        assert!(viewer.album.latest_move().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn slideshow_advances_past_a_video_waiting_to_move() -> anyhow::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        std::fs::write(folder.path().join("1.mp4"), b"video")?;
-        std::fs::write(folder.path().join("2.png"), b"image")?;
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let page = &viewer.album.pages()[0];
-        let path = page.path.clone();
-        let identity = Arc::new(same_file::Handle::from_path(&path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: page.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
-        viewer.slideshow = Some(Slideshow {
-            deadline: Some(Instant::now() - Duration::from_secs(1)),
-            on_top: false,
-            held: false,
-        });
-        assert!(viewer.tick(&ctx, viewer.visible()));
-        assert_eq!(
-            file_name(&viewer.album.pages()[viewer.album.active()]),
-            "2.png"
-        );
-        assert_eq!(std::fs::read(path)?, b"video");
-        Ok(())
-    }
-
-    #[test]
-    fn queued_video_move_does_not_move_a_replacement_file() -> anyhow::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let video = folder.path().join("video.mp4");
-        let renamed = folder.path().join("original.mp4");
-        std::fs::write(&video, b"original")?;
-
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let page = &viewer.album.pages()[0];
-        let path = page.path.clone();
-        let identity = Arc::new(same_file::Handle::from_path(&path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: page.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
-        std::fs::rename(&video, &renamed)?;
-        std::fs::write(&video, b"replacement")?;
-        finish_deferred_moves(&mut viewer, &ctx);
-        assert_eq!(std::fs::read(&video)?, b"replacement");
-        assert_eq!(std::fs::read(&renamed)?, b"original");
-        assert!(!sorted.path().join("video.mp4").exists());
-        assert!(
-            viewer
-                .notice
-                .as_deref()
-                .unwrap()
-                .contains("changed while waiting")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn new_album_does_not_apply_a_move_deferred_in_the_old_album() -> anyhow::Result<()> {
-        let old = tempfile::tempdir()?;
-        let new = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let old_video = old.path().join("old.mp4");
-        let new_image = new.path().join("new.png");
-        std::fs::write(&old_video, b"old")?;
-        std::fs::write(&new_image, b"new")?;
-
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(old.path(), false)?, config)?;
-        let page = &viewer.album.pages()[0];
-        let identity = Arc::new(same_file::Handle::from_path(&page.path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: page.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
-        viewer.open_path(new.path())?;
-        finish_deferred_moves(&mut viewer, &ctx);
-
-        assert_eq!(std::fs::read(new_image)?, *b"new");
-        assert_eq!(std::fs::read(old_video)?, *b"old");
-        assert!(!sorted.path().join("new.png").exists());
-        assert!(!sorted.path().join("old.mp4").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn running_video_move_does_not_modify_the_next_album() -> anyhow::Result<()> {
-        let old = tempfile::tempdir()?;
-        let new = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let video = old.path().join("old.mp4");
-        let image = new.path().join("new.png");
-        std::fs::write(&video, b"old")?;
-        std::fs::write(&image, b"new")?;
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(old.path(), false)?, config)?;
-        let page = &viewer.album.pages()[0];
-        let identity = Arc::new(same_file::Handle::from_path(&page.path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: page.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
-        viewer.finish_mutations(&ctx);
-        viewer.open_path(new.path())?;
-        finish_deferred_moves(&mut viewer, &ctx);
-
-        assert_eq!(std::fs::read(sorted.path().join("old.mp4"))?, b"old");
-        assert_eq!(std::fs::read(&image)?, b"new");
-        assert_eq!(
-            file_name(&viewer.album.pages()[viewer.album.active()]),
-            "new.png"
-        );
-        assert!(viewer.album.latest_move().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn reopening_the_same_folder_during_a_move_removes_the_stale_page() -> anyhow::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let source = folder.path().join("1.mp4");
-        let destination = sorted.path().join("1.mp4");
-        std::fs::write(&source, b"video")?;
-        std::fs::write(folder.path().join("2.png"), b"image")?;
-        let ctx = Context::default();
-        let mut viewer = Viewer::new(
-            ctx.clone(),
-            Album::open(folder.path(), false)?,
-            Config::default(),
-        )?;
-        let (done, result) = mpsc::channel();
-        viewer.running_move = Some(RunningMove {
-            source: Arc::from(viewer.album.pages()[0].path.as_path()),
-            result,
-        });
-        viewer.open_path(folder.path())?;
-        std::fs::rename(&source, &destination)?;
-        done.send(Ok(destination))?;
-        viewer.finish_mutations(&ctx);
-        assert_eq!(file_name(&viewer.album.pages()[0]), "2.png");
-        assert!(viewer.album.latest_move().is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn opening_video_move_and_held_video_undo_require_an_explicit_retry() -> anyhow::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let video = folder.path().join("video.mp4");
-        let destination = sorted.path().join("video.mp4");
-        std::fs::write(&video, b"video")?;
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let id = viewer.album.pages()[0].id;
-        viewer.request_mutation(FileMutation::Active { id, key: '1' }, &ctx, |_, _| {
-            FileUse::Opening
-        });
-        assert!(viewer.notice.as_deref().unwrap().contains("retry"));
-        finish_deferred_moves(&mut viewer, &ctx);
-        assert_eq!(std::fs::read(&video)?, b"video");
-
-        viewer.queue_mutation(FileMutation::Active { id, key: '1' }, &ctx);
-        let batch = viewer.album.latest_move();
-        let identity = Arc::new(same_file::Handle::from_path(&destination)?);
-        viewer.request_mutation(FileMutation::Undo(batch), &ctx, |_, _| {
-            FileUse::Open(Arc::clone(&identity))
-        });
-        assert!(viewer.notice.as_deref().unwrap().contains("Retry"));
-        finish_deferred_moves(&mut viewer, &ctx);
-        assert_eq!(std::fs::read(&destination)?, b"video");
-
-        viewer.queue_mutation(FileMutation::Undo(batch), &ctx);
-        assert_eq!(std::fs::read(&video)?, b"video");
-        assert!(!destination.exists());
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn queued_video_move_rejects_fifo_replacement_without_a_writer() -> anyhow::Result<()> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::FileTypeExt as _;
-
-        let folder = tempfile::tempdir()?;
-        let sorted = tempfile::tempdir()?;
-        let video = folder.path().join("video.mp4");
-        std::fs::write(&video, b"video")?;
-        let ctx = Context::default();
-        let mut config = Config::default();
-        config.move_keys.insert('1', sorted.path().to_owned());
-        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let page = &viewer.album.pages()[0];
-        let identity = Arc::new(same_file::Handle::from_path(&page.path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: page.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
-        std::fs::remove_file(&video)?;
-        let filename = CString::new(video.as_os_str().as_bytes())?;
-        // SAFETY: filename is a valid nul-terminated path and stays alive through the call.
-        if unsafe { libc::mkfifo(filename.as_ptr(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        finish_deferred_moves(&mut viewer, &ctx);
-        assert!(std::fs::symlink_metadata(&video)?.file_type().is_fifo());
-        assert!(!sorted.path().join("video.mp4").exists());
-        assert!(
-            viewer
-                .notice
-                .as_deref()
-                .unwrap()
-                .contains("changed while waiting")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn gallery_batch_moves_and_undoes_images_while_a_video_is_held() -> anyhow::Result<()> {
+    fn video_move_shortcuts_never_move_a_video() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let sorted = tempfile::tempdir()?;
         let video = folder.path().join("1.mp4");
-        let waiting = folder.path().join("2.mp4");
         std::fs::write(&video, b"video")?;
-        std::fs::write(&waiting, b"waiting")?;
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        viewer.key(Action::Move('1'), false, &ctx, |_, _| unreachable!());
+        assert_eq!(viewer.notice.as_deref(), Some("Videos cannot be moved"));
+
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::SelectAll, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert!(viewer.move_prompt.is_none());
+        assert!(
+            viewer
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Skipped 1 video")
+        );
+        viewer.gallery_key(GalleryAction::Undo, &ctx);
+        assert_eq!(std::fs::read(&video)?, b"video");
+        assert!(!sorted.path().join("1.mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_mixed_batch_skips_videos_and_undo_restores_only_images() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let video = folder.path().join("1.mp4");
+        std::fs::write(&video, b"video")?;
         for name in ["2.png", "3.png"] {
             std::fs::write(folder.path().join(name), name.as_bytes())?;
         }
@@ -2729,37 +2241,26 @@ mod tests {
         let mut config = Config::default();
         config.move_keys.insert('1', sorted.path().to_owned());
         let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
-        let held = viewer.album.pages()[0].path.clone();
-        let pending = &viewer.album.pages()[1];
-        let identity = Arc::new(same_file::Handle::from_path(&pending.path)?);
-        viewer.request_mutation(
-            FileMutation::Active {
-                id: pending.id,
-                key: '1',
-            },
-            &ctx,
-            |_, _| FileUse::Open(Arc::clone(&identity)),
-        );
+        let video_id = viewer.album.pages()[0].id;
         viewer.enter_gallery(&ctx);
-        viewer.move_selection(
-            MovePrompt {
-                destination: sorted.path().to_owned(),
-                ids: viewer.album.pages().iter().map(|page| page.id).collect(),
-                hidden: 0,
-                shown_at: None,
-            },
-            &ctx,
-            |_, path| {
-                if path == held {
-                    FileUse::Opening
-                } else {
-                    FileUse::Free
-                }
-            },
+        viewer.gallery_key(GalleryAction::SelectAll, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        let prompt = viewer.move_prompt.take().unwrap();
+        viewer.move_selection(prompt, &ctx);
+
+        assert_eq!(
+            viewer.gallery.as_ref().unwrap().selected_ids(),
+            &HashSet::from([video_id])
+        );
+        assert!(
+            viewer
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Skipped 1 video")
         );
         assert_eq!(std::fs::read(&video)?, b"video");
-        assert_eq!(std::fs::read(&waiting)?, b"waiting");
-        assert!(viewer.notice.as_deref().unwrap().contains("Moved 2/4"));
+        assert!(!sorted.path().join("1.mp4").exists());
         for name in ["2.png", "3.png"] {
             assert!(!folder.path().join(name).exists());
             assert_eq!(std::fs::read(sorted.path().join(name))?, name.as_bytes());
@@ -2826,7 +2327,7 @@ mod tests {
         viewer.gallery_key(GalleryAction::Move('1'), &ctx);
         let prompt = viewer.move_prompt.take().unwrap();
         viewer.gallery.as_mut().unwrap().clear_selection();
-        viewer.move_selection(prompt, &ctx, Playback::file_use);
+        viewer.move_selection(prompt, &ctx);
         assert_eq!(viewer.album.pages().len(), 3);
         assert_eq!(viewer.gallery.as_ref().unwrap().current(3), Some(1));
         assert!(viewer.gallery.as_ref().unwrap().selected_ids().is_empty());

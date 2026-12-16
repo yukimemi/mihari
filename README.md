@@ -45,7 +45,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `[`, `]` | Shift the current spread back or forward by one page |
 | `Tab` | Select the other page in a spread (the footer shows the selected side) |
 | `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | Copy original-resolution image data, copy its local path, open its containing folder |
-| A key from `[move]`, `u` | Move the selected file, undo the last move |
+| A key from `[move]`, `u` | Move the selected image, undo the last move |
 | `s`, `t` | Toggle slideshow, toggle always-on-top |
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
@@ -66,14 +66,14 @@ Gallery display, search and sort shortcuts:
 | `Shift+Space` | Add the inclusive range from the anchor to focus in display order (if the anchor is hidden or absent, select focus and set a new anchor) |
 | `Ctrl+A` | Add all filtered items to the selection |
 | `Ctrl+Shift+A` | Clear all selections, including hidden items, and the anchor |
-| `Alt+` configured move key | Move the selected files (including hidden ones) after confirmation |
+| `Alt+` configured move key | Move selected images (including hidden ones) after confirmation; skip videos |
 | `u` | Undo the last move or batch |
 | `Esc` | Close preview, clear filter, clear selection, then return to the viewer |
 | `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | In preview: copy image data, copy local path, open containing folder |
 
 Sorting and filtering only change the gallery's display; the album order is untouched. Focus stays on the same item while it is shown; if filtered out, the nearest following item (then the nearest preceding one) receives focus. With no matches, movement, `Enter` and `p` do nothing until the filter changes. Selected files retain their selection across sorts, filters, reflow and viewer round trips. The green check badge marks selected cells; the footer shows the total selected count and how many are hidden by the filter. Opening another album clears selection.
 
-Gallery moves require an explicit selection, even for one file. The confirmation lists the destination and the total and hidden selection counts; Cancel is the default. Tab to the move button and press Enter, or click it, to confirm. Archives cannot be moved. A file that cannot move, including a video still in use, stays selected without blocking the rest of the batch. Successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer still move only the active file.
+Gallery moves require an explicit selection, even for one image. The confirmation lists the destination, the total and hidden selection counts, and how many videos will be skipped. Cancel is the default. Tab to the move button and press Enter, or click it, to confirm. Videos and archives are read-only in Mihari. Skipped videos and images that fail to move stay selected. Successful moves are removed from the album and selection. One `u` restores the successful moves from the last batch in album order. Ordinary move keys in the viewer move only the active image.
 
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps focus visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 

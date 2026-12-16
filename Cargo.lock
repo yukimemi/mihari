@@ -2621,7 +2621,6 @@ dependencies = [
  "renamore",
  "reqwest",
  "rfd",
- "same-file",
  "self_update 1.4.0",
  "serde",
  "tempfile",

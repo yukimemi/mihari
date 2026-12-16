@@ -6,10 +6,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use alhazen_core::{
-    demux::{self, ContainerFormat},
-    source::FileSource,
-};
 use zip::ZipArchive;
 
 pub(crate) const EXTENSIONS: &[&str] = &[
@@ -28,14 +24,11 @@ pub(crate) enum PageKind {
 }
 
 impl PageKind {
-    fn from_path(path: &Path) -> Option<Self> {
+    fn from_path(path: &Path, explicit: bool) -> Option<Self> {
         if has_extension(path, EXTENSIONS) {
             Some(Self::Image)
         } else if has_extension(path, VIDEO_EXTENSIONS)
-            && (!has_extension(path, &["ts"])
-                || FileSource::open(path)
-                    .and_then(|mut source| demux::probe(&mut source))
-                    .is_ok_and(|format| matches!(format, Some(ContainerFormat::MpegTs))))
+            && (explicit || !has_extension(path, &["ts"]))
         {
             Some(Self::Video)
         } else {
@@ -141,19 +134,20 @@ impl Album {
         let path = path.canonicalize()?;
         let kind = fs::metadata(&path)?.file_type();
         if kind.is_dir() {
-            return Self::scan([Ok(path)], recurse);
+            return Self::scan([Ok(path)], recurse, None);
         }
         if kind.is_file() && has_extension(&path, ARCHIVE_EXTENSIONS) {
             return Self::open_archive(path);
         }
-        if !kind.is_file() || PageKind::from_path(&path).is_none() {
+        if !kind.is_file() || PageKind::from_path(&path, true).is_none() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "expected a folder, supported image or video, or ZIP/CBZ archive",
             ));
         }
         let folder = path.parent().unwrap().to_path_buf();
-        let mut album = Self::scan([Ok(folder)], recurse)?;
+        let explicit_ts = has_extension(&path, &["ts"]).then_some(path.as_path());
+        let mut album = Self::scan([Ok(folder)], recurse, explicit_ts)?;
         album.active = album
             .pages
             .iter()
@@ -267,12 +261,13 @@ impl Album {
             path.canonicalize()
                 .map_err(|error| folder_error(path, error))
         });
-        Self::scan(roots, recurse)
+        Self::scan(roots, recurse, None)
     }
 
     fn scan(
         roots: impl IntoIterator<Item = io::Result<PathBuf>>,
         recurse: bool,
+        explicit_ts: Option<&Path>,
     ) -> io::Result<Self> {
         let mut album = Self::default();
         let mut pending = Vec::new();
@@ -284,7 +279,7 @@ impl Album {
                     continue;
                 }
                 album
-                    .append_pages(&folder, recurse, &mut pending)
+                    .append_pages(&folder, recurse, &mut pending, explicit_ts)
                     .map_err(|error| folder_error(&folder, error))?;
                 seen.insert(folder);
             }
@@ -298,6 +293,7 @@ impl Album {
         folder: &Path,
         recurse: bool,
         pending: &mut Vec<PathBuf>,
+        explicit_ts: Option<&Path>,
     ) -> io::Result<()> {
         let first_page = self.pages.len();
         let first_dir = pending.len();
@@ -306,7 +302,8 @@ impl Album {
             let kind = entry.file_type()?;
             if kind.is_file() {
                 let path = entry.path();
-                if let Some(kind) = PageKind::from_path(&path) {
+                if let Some(kind) = PageKind::from_path(&path, explicit_ts == Some(path.as_path()))
+                {
                     self.pages.push(Page { id: 0, path, kind });
                 }
             } else if recurse && kind.is_dir() && !kind.is_symlink() {
@@ -814,32 +811,35 @@ mod tests {
     }
 
     #[test]
-    fn ts_sources_do_not_join_the_album_but_transport_streams_do() -> anyhow::Result<()> {
+    fn ambiguous_ts_files_require_an_explicit_open() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         fs::write(folder.path().join("1.png"), [])?;
         fs::write(folder.path().join("2.ts"), b"export const page = 2;\n")?;
-        let mut packets = [0; 188 * 3];
-        for packet in packets.as_chunks_mut::<188>().0 {
-            packet[0] = 0x47;
-        }
         let video = folder.path().join("3.TS");
-        fs::write(&video, packets)?;
-        fs::write(folder.path().join("4.png"), [])?;
-        let album = Album::open(&video, false)?;
-        assert_eq!(
+        fs::write(&video, [])?;
+        fs::write(folder.path().join("4.m2ts"), [])?;
+        fs::write(folder.path().join("5.png"), [])?;
+        let names = |album: &Album| {
             album
                 .pages()
                 .iter()
-                .map(|page| (page.path.file_name().unwrap().to_str().unwrap(), page.kind))
-                .collect::<Vec<_>>(),
-            [
-                ("1.png", PageKind::Image),
-                ("3.TS", PageKind::Video),
-                ("4.png", PageKind::Image),
-            ]
+                .map(|page| {
+                    page.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&Album::open(folder.path(), false)?),
+            ["1.png", "4.m2ts", "5.png"]
         );
+        let album = Album::open(&video, false)?;
+        assert_eq!(names(&album), ["1.png", "3.TS", "4.m2ts", "5.png"]);
         assert_eq!(album.active(), 1);
-        assert!(Album::open(&folder.path().join("2.ts"), false).is_err());
+        assert_eq!(album.pages()[1].kind, PageKind::Video);
         Ok(())
     }
 

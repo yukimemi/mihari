@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    fs::File,
     io::{self, Seek as _},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -8,7 +9,7 @@ use std::{
 };
 
 use alhazen_core::{
-    FfmpegConfig, Player, PlayerConfig, PlayerEvent, PlayerState, Source, VideoFrame,
+    FfmpegConfig, Player, PlayerConfig, PlayerEvent, PlayerState, VideoFrame,
     backend::{Backend, NativeBackend},
     demux::{self, ContainerFormat, Demuxer, Metadata, Packet, StreamInfo, StreamKind},
     source::MediaSource,
@@ -17,6 +18,9 @@ use eframe::{
     egui::{self, TextureId},
     glow::{self, HasContext as _},
 };
+
+#[cfg(target_os = "linux")]
+use crate::linux_audio::{LinuxAudio, RunningAudio};
 
 use crate::video_rotation::{Rotation, read_rotations};
 
@@ -598,6 +602,10 @@ impl Drop for FileLease {
 }
 
 struct Session {
+    #[cfg(target_os = "linux")]
+    _audio: Option<RunningAudio>,
+    #[cfg(target_os = "linux")]
+    audio_warning: Option<String>,
     player: Player,
     settings: Settings,
     duration: Option<Duration>,
@@ -609,26 +617,43 @@ struct Session {
 
 impl Session {
     fn open(lease: FileLease, bounds: (u32, u32)) -> Result<Self, String> {
-        let (demuxer, rotation) = open_video(&lease.path).map_err(|error| error.to_string())?;
-        if !lease.is_current() {
-            return Err("Video selection changed".into());
-        }
-        Self::with_demuxer(lease, demuxer, bounds, rotation)
+        let (demuxer, rotation) = open_video(lease)?;
+        Self::with_demuxer(demuxer, bounds, rotation)
     }
 
     fn with_demuxer(
-        lease: FileLease,
-        demuxer: Box<dyn Demuxer>,
+        demuxer: impl Demuxer + 'static,
         bounds: (u32, u32),
         rotation: Rotation,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let (audio, mut audio_warning) = if demuxer
+            .streams()
+            .iter()
+            .any(|stream| stream.kind == StreamKind::Audio)
+        {
+            match LinuxAudio::open() {
+                Ok(audio) => (Some(audio), None),
+                Err(error) => (
+                    None,
+                    Some(format!("No audio output ({error}); playing without sound")),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let player = Player::open_with_demuxer(
-            Box::new(TrackedDemuxer::new(demuxer, lease)?),
+            Box::new(demuxer),
             true,
             PlayerConfig {
                 #[cfg(all(windows, target_env = "msvc"))]
                 registry: (!crate::media_foundation::available())
                     .then(|| Arc::new(alhazen_core::backend::Registry::empty_with_native())),
+                #[cfg(target_os = "linux")]
+                audio_output: audio.as_ref().map_or(
+                    alhazen_core::audio::AudioOutputConfig::Disabled,
+                    LinuxAudio::output,
+                ),
                 max_output_size: Some(decode_bounds(bounds, rotation)),
                 ffmpeg: FfmpegConfig {
                     enabled: false,
@@ -638,7 +663,22 @@ impl Session {
             },
         )
         .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        let audio = audio
+            .filter(|_| player.has_audio())
+            .and_then(|audio| match audio.start() {
+                Ok(audio) => Some(audio),
+                Err(error) => {
+                    audio_warning =
+                        Some(format!("No audio output ({error}); playing without sound"));
+                    None
+                }
+            });
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            _audio: audio,
+            #[cfg(target_os = "linux")]
+            audio_warning,
             duration: player.duration(),
             display_size: player.video_size().map(|(width, height)| [width, height]),
             rotation,
@@ -725,6 +765,9 @@ impl Session {
             }
             _ => None,
         };
+        #[cfg(target_os = "linux")]
+        let mut warning = self.audio_warning.take();
+        #[cfg(not(target_os = "linux"))]
         let mut warning = None;
         for event in self.player.events().try_iter() {
             if let PlayerEvent::Warning(message) = event {
@@ -781,40 +824,87 @@ fn decode_bounds((width, height): (u32, u32), rotation: Rotation) -> (u32, u32) 
     }
 }
 
-fn probe_video(path: &Path) -> alhazen_core::Result<(Box<dyn MediaSource>, ContainerFormat)> {
-    let mut source = Source::File(path.to_owned()).open()?;
-    let format = demux::probe(source.as_mut())?.ok_or(alhazen_core::Error::Unsupported(
-        "unsupported video container",
-    ))?;
-    Ok((source, format))
+struct VideoFile {
+    file: File,
+    len: u64,
+    path: Arc<Path>,
 }
 
-fn open_video(path: &Path) -> alhazen_core::Result<(Box<dyn Demuxer>, Rotation)> {
-    let (mut source, format) = probe_video(path)?;
+// The demuxer and its factory share one open file and cursor. The demux thread
+// replaces demuxers sequentially, never reading the old one after a rewind.
+#[derive(Clone)]
+struct LocalVideoSource(Arc<VideoFile>);
+
+impl LocalVideoSource {
+    fn open(path: Arc<Path>) -> io::Result<Self> {
+        let file = File::open(&*path)?;
+        let len = file.metadata()?.len();
+        Ok(Self(Arc::new(VideoFile { file, len, path })))
+    }
+}
+
+impl io::Read for LocalVideoSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.0.file).read(buf)
+    }
+}
+
+impl io::Seek for LocalVideoSource {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        (&self.0.file).seek(pos)
+    }
+}
+
+impl MediaSource for LocalVideoSource {
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.0.len)
+    }
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn is_live(&self) -> bool {
+        false
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn description(&self) -> String {
+        self.0.path.display().to_string()
+    }
+}
+
+fn open_video(lease: FileLease) -> Result<(impl Demuxer, Rotation), String> {
+    let mut source =
+        LocalVideoSource::open(Arc::clone(&lease.path)).map_err(|error| error.to_string())?;
+    let format = demux::probe(&mut source)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Unsupported video container".to_owned())?;
     let rotations = if matches!(format, ContainerFormat::Mp4) {
-        let rotations = read_rotations(source.as_mut()).unwrap_or_default();
-        source.rewind()?;
-        rotations
+        read_rotations(&mut source).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let demuxer = NativeBackend.open_demuxer(format, source)?;
+    let reopen = move || {
+        let mut source = source.clone();
+        source.rewind()?;
+        NativeBackend.open_demuxer(format, Box::new(source))
+    };
+    let demuxer = reopen().map_err(|error| error.to_string())?;
+    if !lease.is_current() {
+        return Err("Video selection changed".into());
+    }
     let rotation = demuxer
         .streams()
         .iter()
         .find(|stream| stream.kind == StreamKind::Video)
         .and_then(|stream| rotations.into_iter().find(|&(id, _)| id == stream.id))
         .map_or(Rotation::None, |(_, rotation)| rotation);
-    Ok((demuxer, rotation))
+    Ok((TrackedDemuxer::new(demuxer, reopen, lease)?, rotation))
 }
 
-fn open_demuxer(path: &Path) -> alhazen_core::Result<Box<dyn Demuxer>> {
-    let (source, format) = probe_video(path)?;
-    NativeBackend.open_demuxer(format, source)
-}
-
-struct TrackedDemuxer {
+struct TrackedDemuxer<F> {
     demuxer: Box<dyn Demuxer>,
+    reopen: F,
     verify_track: Option<u32>,
     checking_start: bool,
     found_video: bool,
@@ -826,8 +916,8 @@ struct TrackedDemuxer {
     lease: FileLease,
 }
 
-impl TrackedDemuxer {
-    fn new(demuxer: Box<dyn Demuxer>, lease: FileLease) -> Result<Self, String> {
+impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
+    fn new(demuxer: Box<dyn Demuxer>, reopen: F, lease: FileLease) -> Result<Self, String> {
         let streams = demuxer.streams();
         let video = streams
             .iter()
@@ -839,6 +929,7 @@ impl TrackedDemuxer {
             .then_some(video.id);
         Ok(Self {
             demuxer,
+            reopen,
             verify_track,
             checking_start: verify_track.is_some(),
             found_video: false,
@@ -896,7 +987,7 @@ impl TrackedDemuxer {
     }
 
     fn replay_lead_in(&mut self) -> alhazen_core::Result<()> {
-        let mut demuxer = open_demuxer(&self.lease.path)?;
+        let mut demuxer = (self.reopen)()?;
         if let Some(target) = self.seek_target {
             demuxer.seek(target)?;
         }
@@ -931,7 +1022,7 @@ impl TrackedDemuxer {
     }
 }
 
-impl Demuxer for TrackedDemuxer {
+impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send> Demuxer for TrackedDemuxer<F> {
     fn streams(&self) -> &[StreamInfo] {
         self.demuxer.streams()
     }
@@ -953,7 +1044,7 @@ impl Demuxer for TrackedDemuxer {
             .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
         let result = if target.is_zero() && self.checking_start {
             // Seeking to the first video keyframe can skip the audio that precedes it.
-            open_demuxer(&self.lease.path).map(|demuxer| {
+            (self.reopen)().map(|demuxer| {
                 self.demuxer = demuxer;
                 Duration::ZERO
             })
@@ -1183,6 +1274,16 @@ mod tests {
         }
     }
 
+    fn test_session(
+        lease: FileLease,
+        video: TestVideo,
+        bounds: (u32, u32),
+    ) -> Result<Session, String> {
+        let demuxer =
+            TrackedDemuxer::new(Box::new(video), || Ok(Box::<TestVideo>::default()), lease)?;
+        Session::with_demuxer(demuxer, bounds, Rotation::None)
+    }
+
     #[test]
     fn subsequent_video_decodes_while_old_demuxer_is_still_blocked() -> anyhow::Result<()> {
         let (started, blocked) = mpsc::channel();
@@ -1196,14 +1297,13 @@ mod tests {
             } else {
                 None
             };
-            Session::with_demuxer(
+            test_session(
                 lease,
-                Box::new(TestVideo {
+                TestVideo {
                     read_gate,
                     ..Default::default()
-                }),
+                },
                 bounds,
-                Rotation::None,
             )
         })?;
         playback.open(old, false);
@@ -1243,7 +1343,7 @@ mod tests {
                 let _ = receiver.recv();
                 return Err("stale probe error".into());
             }
-            Session::with_demuxer(lease, Box::<TestVideo>::default(), bounds, Rotation::None)
+            test_session(lease, TestVideo::default(), bounds)
         })?;
         playback.open(old, false);
         blocked.recv_timeout(Duration::from_secs(4))?;
@@ -1373,14 +1473,13 @@ mod tests {
         let gate = Mutex::new(Some((started, stop_waiting)));
         let path = Path::new("stalled-first-packet.webm");
         let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
-            Session::with_demuxer(
+            test_session(
                 lease,
-                Box::new(TestVideo {
+                TestVideo {
                     read_gate: gate.lock().unwrap().take(),
                     ..Default::default()
-                }),
+                },
                 bounds,
-                Rotation::None,
             )
         })?;
         playback.open(path, true);
@@ -1418,7 +1517,7 @@ mod tests {
             } else {
                 TestVideo::default()
             };
-            Session::with_demuxer(lease, Box::new(video), bounds, Rotation::None)
+            test_session(lease, video, bounds)
         })?;
         playback.open(path, true);
         wait_for(|| {
@@ -1468,15 +1567,14 @@ mod tests {
         let gate = Mutex::new(Some((started, stop_waiting)));
         let path = Path::new("stalled-during-playback.webm");
         let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
-            Session::with_demuxer(
+            test_session(
                 lease,
-                Box::new(TestVideo {
+                TestVideo {
                     read_gate: gate.lock().unwrap().take(),
                     block_after_first: true,
                     ..Default::default()
-                }),
+                },
                 bounds,
-                Rotation::None,
             )
         })?;
         playback.open(path, true);
@@ -1510,15 +1608,14 @@ mod tests {
         let (resume, stop_waiting) = mpsc::channel();
         let gate = Mutex::new(Some((started, stop_waiting)));
         let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
-            Session::with_demuxer(
+            test_session(
                 lease,
-                Box::new(TestVideo {
+                TestVideo {
                     seek_gate: gate.lock().unwrap().take(),
                     tail: Some(Duration::from_secs(60)),
                     ..Default::default()
-                }),
+                },
                 bounds,
-                Rotation::None,
             )
         })?;
         playback.open(Path::new("paused.webm"), false);
@@ -1555,23 +1652,24 @@ mod tests {
     fn video_prefeed_replays_every_lead_in_packet_in_order() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("long-lead-in.webm");
+        let renamed = folder.path().join("renamed.webm");
         std::fs::write(&path, webm_with_audio_lead_in(true))?;
-        let mut original = open_demuxer(&path)?;
-        let mut tracked = TrackedDemuxer::new(
-            open_demuxer(&path)?,
-            FileLease {
-                mailbox: Arc::default(),
-                ctx: egui::Context::default(),
-                media: 0,
-                path: Arc::from(path),
-            },
-        )
+        let (mut tracked, _) = open_video(FileLease {
+            mailbox: Arc::default(),
+            ctx: egui::Context::default(),
+            media: 0,
+            path: Arc::from(path.as_path()),
+        })
         .map_err(anyhow::Error::msg)?;
+        std::fs::rename(&path, &renamed)?;
+        std::fs::write(&path, b"replacement")?;
         for rewind in [false, true] {
             if rewind {
                 assert_eq!(tracked.seek(Duration::ZERO)?, Duration::ZERO);
-                original = open_demuxer(&tracked.lease.path)?;
             }
+            let source = LocalVideoSource::open(Arc::from(renamed.as_path()))?;
+            let mut original =
+                NativeBackend.open_demuxer(ContainerFormat::Matroska, Box::new(source))?;
             let first_video = tracked.next_packet()?.expect("prefed video");
             assert_eq!(first_video.stream, 1);
             for i in 0..512 {

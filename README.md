@@ -4,15 +4,15 @@
 
 Mihari is a keyboard-driven image viewer and sorter with in-window video playback.
 
-Prebuilt binaries for Windows (x86-64), macOS (Apple Silicon), and Linux (x86-64, glibc) are available on [GitHub Releases](https://github.com/yukimemi/mihari/releases/latest). On Linux the prebuilt binary needs the ALSA shared library (`libasound.so.2`, packaged as `libasound2t64` or `libasound2` on Ubuntu/Debian). No external player, FFmpeg executable, or NASM is needed at runtime.
+Prebuilt binaries for Windows (x86-64), macOS (Apple Silicon), and Linux (x86-64, glibc) are available on [GitHub Releases](https://github.com/yukimemi/mihari/releases/latest). No external player, FFmpeg executable, or NASM is needed at runtime.
 
 To install from source, prepare the build dependencies before running `cargo install mihari --locked` or `cargo install --path . --locked` from a checkout. This also applies to manual self-updates of Cargo installs.
 
 | Build target | Additional build prerequisites |
 | --- | --- |
 | Windows x86-64 | Put [NASM](https://www.nasm.us/) on `PATH` (for example, `scoop install nasm`). |
-| Linux x86-64 | Install NASM, `pkg-config`, and ALSA development files. On Ubuntu/Debian: `sudo apt install nasm pkg-config libasound2-dev`. |
-| macOS Apple Silicon | No additional NASM or ALSA setup. |
+| Linux x86-64 | Install NASM. On Ubuntu/Debian: `sudo apt install nasm`. |
+| macOS Apple Silicon | None. |
 
 ```powershell
 cargo install mihari --locked
@@ -93,7 +93,7 @@ Moves and undos never overwrite existing files. You can undo multiple moves unti
 
 ## Local video playback
 
-Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (`.mkv`, `.webm`), and MPEG transport stream (`.ts`, `.m2ts`) videos. `.ts` files must have an MPEG transport stream signature, so TypeScript source files are not included. MP4 and QuickTime videos respect 90°, 180°, and 270° track display rotations. A video occupies one page even in spread mode. It plays with audio in the same viewer, starts paused in normal browsing, and stops when you navigate away or enter the gallery.
+Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (`.mkv`, `.webm`), and MPEG transport stream (`.m2ts`) videos. To open an MPEG `.ts` file, pass its path or pick it with `o`; folder scans skip `.ts` because TypeScript files share the extension. MP4 and QuickTime videos respect 90°, 180°, and 270° track display rotations. A video occupies one page even in spread mode. It plays with audio in the same viewer, starts paused in normal browsing, and stops when you navigate away or enter the gallery.
 
 | Video key | Action |
 | --- | --- |
@@ -105,6 +105,8 @@ Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (
 The slideshow starts videos automatically and waits for them to finish. `Space` pauses both the video and slideshow advance; press it again to resume. `s` stops the slideshow and pauses the current video. A single video loops during the slideshow. If a video cannot play, Mihari shows the error and waits the usual slide delay before advancing; a single failed video stays on its error without repeatedly reopening.
 
 Container support does not guarantee codec support. Mihari uses its built-in decoders and platform decoders (Media Foundation on Windows and VideoToolbox on macOS). On Windows N without the Media Feature Pack, images and videos supported by the built-in decoders still work. Mihari decodes MP3 audio in supported video containers without external tools. On Linux, H.264 requires a compatible GPU and driver with VA-API or NVIDIA NVDEC decoding. If a codec or its decoder is unavailable, or the file is damaged, only that video is affected.
+
+On Linux, Mihari loads ALSA (`libasound.so.2`, packaged as `libasound2t64` or `libasound2` on Ubuntu/Debian) only when opening a video with an audio track. Without ALSA or an available audio device, the video plays without sound and image viewing works normally.
 
 ## Updates
 

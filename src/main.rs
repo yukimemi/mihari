@@ -6,6 +6,8 @@ mod dimensions;
 mod gallery;
 mod gallery_view;
 mod input;
+#[cfg(target_os = "linux")]
+mod linux_audio;
 mod loader;
 #[cfg(all(windows, target_env = "msvc"))]
 mod media_foundation;

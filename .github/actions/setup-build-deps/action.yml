@@ -1,19 +1,15 @@
 name: Desktop build prerequisites
-description: Install NASM and the Linux ALSA development files needed by the media engine.
+description: Install NASM for the media engine on x86-64.
 
 runs:
   using: composite
   steps:
-    - name: Install Linux build prerequisites
-      if: runner.os == 'Linux'
+    - name: Install NASM on Linux x64
+      if: runner.os == 'Linux' && runner.arch == 'X64'
       shell: bash
       run: |
-        packages=(pkg-config libasound2-dev)
-        if [[ "$RUNNER_ARCH" == X64 ]]; then
-          packages+=(nasm)
-        fi
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        sudo apt-get install -y --no-install-recommends nasm
     - name: Add NASM to PATH on Windows x64
       if: runner.os == 'Windows' && runner.arch == 'X64'
       shell: pwsh

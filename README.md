@@ -93,7 +93,7 @@ Moves and undos never overwrite existing files. You can undo multiple moves unti
 
 ## Local video playback
 
-Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (`.mkv`, `.webm`), and MPEG transport stream (`.ts`, `.m2ts`) videos. MP4 and QuickTime videos respect 90°, 180°, and 270° track display rotations. A video occupies one page even in spread mode. It plays with audio in the same viewer, starts paused in normal browsing, and stops when you navigate away or enter the gallery.
+Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (`.mkv`, `.webm`), and MPEG transport stream (`.ts`, `.m2ts`) videos. `.ts` files must have an MPEG transport stream signature, so TypeScript source files are not included. MP4 and QuickTime videos respect 90°, 180°, and 270° track display rotations. A video occupies one page even in spread mode. It plays with audio in the same viewer, starts paused in normal browsing, and stops when you navigate away or enter the gallery.
 
 | Video key | Action |
 | --- | --- |

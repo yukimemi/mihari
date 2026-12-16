@@ -158,9 +158,7 @@ impl Exchange {
     fn seek(&mut self, seek: Seek, play: bool) {
         self.generation.seek += 1;
         self.control.seek = Some(self.control.seek.map_or(seek, |old| old.followed_by(seek)));
-        if play {
-            self.control.playing = Some(true);
-        }
+        self.control.playing = Some(play);
         self.output.status = None;
         self.output.frame = None;
     }
@@ -313,6 +311,9 @@ impl Playback {
             state.seek(seek, play);
             state.output.position = self.position;
             self.mailbox.notify(&mut state);
+            if !play {
+                self.visible = None;
+            }
             self.load_deadline = Some(LoadDeadline::new("Video seek timed out"));
             self.status = VideoStatus::Loading;
         }
@@ -526,6 +527,10 @@ fn start_open(
     let mut state = mailbox.state.lock().unwrap();
     if state.shutdown || state.generation.media != media {
         return Ok(());
+    }
+    // One stalled file must not exhaust the budget when selected again.
+    if state.held_files.iter().any(|(_, held)| **held == *path) {
+        return Err("This video is still waiting for a previous disk read".into());
     }
     // Bound both concurrent probes and demuxers detached while blocked in OS reads.
     if state.held_files.len() >= MAX_OPEN_FILES {
@@ -942,11 +947,19 @@ impl Demuxer for TrackedDemuxer {
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
         self.prefix.clear();
         self.replay_skip = 0;
-        self.seek_target = Some(target);
+        self.seek_target = (!target.is_zero()).then_some(target);
         self.checking_start = self.verify_track.is_some();
         self.lease
             .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
-        let result = self.demuxer.seek(target);
+        let result = if target.is_zero() && self.checking_start {
+            // Seeking to the first video keyframe can skip the audio that precedes it.
+            open_demuxer(&self.lease.path).map(|demuxer| {
+                self.demuxer = demuxer;
+                Duration::ZERO
+            })
+        } else {
+            self.demuxer.seek(target)
+        };
         self.lease.set_read_deadline(None);
         result
     }
@@ -1234,6 +1247,14 @@ mod tests {
         })?;
         playback.open(old, false);
         blocked.recv_timeout(Duration::from_secs(4))?;
+        for _ in 0..MAX_OPEN_FILES {
+            playback.open(old, false);
+            wait_for(|| {
+                playback.poll();
+                matches!(playback.status(), VideoStatus::Error(message)
+                    if message == "This video is still waiting for a previous disk read")
+            });
+        }
         playback.open(new, false);
         wait_for(|| {
             playback
@@ -1413,7 +1434,7 @@ mod tests {
                     .is_some()
         });
 
-        playback.seek_relative(30.0, false);
+        playback.seek_relative(30.0, true);
         blocked.recv_timeout(Duration::from_secs(4))?;
         playback.load_deadline.as_mut().unwrap().until = Instant::now();
         playback.poll();
@@ -1546,23 +1567,29 @@ mod tests {
             },
         )
         .map_err(anyhow::Error::msg)?;
-        let first_video = tracked.next_packet()?.expect("prefed video");
-        assert_eq!(first_video.stream, 1);
-        for i in 0..512 {
-            let want = original.next_packet()?.expect("original audio packet");
-            let got = tracked.next_packet()?.expect("replayed audio packet");
-            assert_eq!(got.stream, 2);
-            assert_eq!(got.pts, Duration::from_millis(i * 20));
-            assert_eq!(got.pts, want.pts);
-            assert_eq!(got.data, want.data);
+        for rewind in [false, true] {
+            if rewind {
+                assert_eq!(tracked.seek(Duration::ZERO)?, Duration::ZERO);
+                original = open_demuxer(&tracked.lease.path)?;
+            }
+            let first_video = tracked.next_packet()?.expect("prefed video");
+            assert_eq!(first_video.stream, 1);
+            for i in 0..512 {
+                let want = original.next_packet()?.expect("original audio packet");
+                let got = tracked.next_packet()?.expect("replayed audio packet");
+                assert_eq!(got.stream, 2);
+                assert_eq!(got.pts, Duration::from_millis(i * 20));
+                assert_eq!(got.pts, want.pts);
+                assert_eq!(got.data, want.data);
+            }
+            let expected_video = original.next_packet()?.expect("original video packet");
+            assert_eq!(first_video.pts, expected_video.pts);
+            assert_eq!(first_video.data, expected_video.data);
+            assert!(
+                tracked.next_packet()?.is_none(),
+                "prefed video must not be sent twice"
+            );
         }
-        let expected_video = original.next_packet()?.expect("original video packet");
-        assert_eq!(first_video.pts, expected_video.pts);
-        assert_eq!(first_video.data, expected_video.data);
-        assert!(
-            tracked.next_packet()?.is_none(),
-            "prefed video must not be sent twice"
-        );
         Ok(())
     }
 

@@ -119,23 +119,30 @@ enum FileMutation {
 }
 
 impl FileMutation {
+    fn sources<'a>(&self, album: &'a Album) -> impl Iterator<Item = (&'a Path, PageKind)> {
+        let (page, batch) = match self {
+            Self::Active { id, .. } => (album.page_by_id(*id), None),
+            Self::Undo(batch) => (None, *batch),
+        };
+        page.into_iter()
+            .map(|page| (page.path.as_path(), page.kind))
+            .chain(album.undo_sources(batch))
+    }
+
     fn touches_video(&self, album: &Album, page: &Page) -> bool {
-        match self {
-            Self::Active { id, .. } => page.id == *id,
-            Self::Undo(batch) => album
-                .undo_video_sources(*batch)
-                .any(|path| path == page.path.as_path()),
-        }
+        self.sources(album)
+            .any(|(path, kind)| kind == PageKind::Video && path == page.path)
     }
 
     fn has_held_source(&self, album: &Album, mut holds_file: impl FnMut(&Path) -> bool) -> bool {
-        match self {
-            Self::Active { id, .. } => album
-                .page_by_id(*id)
-                .is_some_and(|page| page.kind == PageKind::Video && holds_file(&page.path)),
-            Self::Undo(batch) => album.undo_video_sources(*batch).any(holds_file),
-        }
+        self.sources(album)
+            .any(|(path, kind)| kind == PageKind::Video && holds_file(path))
     }
+}
+
+struct DeferredMutation {
+    mutation: FileMutation,
+    sources: Vec<(PathBuf, same_file::Handle)>,
 }
 
 #[derive(Default)]
@@ -192,7 +199,7 @@ pub(crate) struct Viewer {
     video_id: Option<usize>,
     video_playing: bool,
     volume: u8,
-    file_mutations: Vec<FileMutation>,
+    file_mutations: Vec<DeferredMutation>,
     show_name: bool,
     show_resolution: bool,
     config: Config,
@@ -589,7 +596,20 @@ impl Viewer {
             self.close_video();
         }
         if mutation.has_held_source(&self.album, |path| holds_file(&self.video, path)) {
-            self.file_mutations.push(mutation);
+            let sources = mutation
+                .sources(&self.album)
+                .map(|(path, _)| {
+                    same_file::Handle::from_path(path).map(|file| (path.to_owned(), file))
+                })
+                .collect::<io::Result<_>>();
+            match sources {
+                Ok(sources) => self
+                    .file_mutations
+                    .push(DeferredMutation { mutation, sources }),
+                Err(error) => {
+                    self.notice = Some(format!("Could not queue file operation: {error}"))
+                }
+            }
         } else {
             self.apply_mutation(mutation, false, ctx);
         }
@@ -597,13 +617,28 @@ impl Viewer {
 
     fn finish_mutations(&mut self, ctx: &Context) {
         let mut index = 0;
-        while let Some(mutation) = self.file_mutations.get(index) {
-            if mutation.has_held_source(&self.album, |path| self.video.holds_file(path)) {
+        while let Some(pending) = self.file_mutations.get(index) {
+            if pending
+                .mutation
+                .has_held_source(&self.album, |path| self.video.holds_file(path))
+            {
                 index += 1;
-            } else {
-                let mutation = self.file_mutations.remove(index);
-                self.apply_mutation(mutation, true, ctx);
+                continue;
             }
+            let DeferredMutation { mutation, sources } = self.file_mutations.remove(index);
+            if let Some((path, _)) = sources.iter().find(|(path, original)| {
+                !same_file::Handle::from_path(path).is_ok_and(|current| &current == original)
+            }) {
+                self.notice = Some(format!(
+                    "Cancelled queued file operation: {} changed while waiting",
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                ));
+                continue;
+            }
+            drop(sources);
+            self.apply_mutation(mutation, true, ctx);
         }
     }
 
@@ -628,7 +663,7 @@ impl Viewer {
     fn video_is_mutation_target(&self, page: &Page) -> bool {
         self.file_mutations
             .iter()
-            .any(|mutation| mutation.touches_video(&self.album, page))
+            .any(|pending| pending.mutation.touches_video(&self.album, page))
     }
 
     fn close_video(&mut self) {
@@ -682,12 +717,12 @@ impl Viewer {
                 }
             }
             VideoAction::Seek(seconds) => {
-                let ended = matches!(self.video.status(), VideoStatus::Ended);
-                let resume = ended && self.slideshow.as_ref().is_some_and(|slide| !slide.held);
-                if ended {
-                    self.video_playing = resume;
+                if matches!(self.video.status(), VideoStatus::Ended) {
+                    self.video_playing = self.slideshow.as_ref().is_some_and(|slide| !slide.held);
                 }
-                self.video.seek_relative(f64::from(seconds), resume);
+                // EOF can also arrive on the worker after this input was handled.
+                self.video
+                    .seek_relative(f64::from(seconds), self.video_playing);
             }
             VideoAction::Volume(step) => {
                 self.volume = self.volume.saturating_add_signed(step * 5).min(100);
@@ -1238,7 +1273,7 @@ impl Viewer {
             }
         } else if pages[visible.clone()]
             .iter()
-            .all(|page| self.loader.get(page.id).is_some())
+            .all(|page| page.kind == PageKind::Video || self.loader.get(page.id).is_some())
         {
             SlideContent::Timed
         } else {
@@ -1322,7 +1357,12 @@ impl Viewer {
             mesh.indices.extend([0, 1, 2, 0, 2, 3]);
             painter.add(egui::Shape::mesh(mesh));
         } else {
-            centered(painter, canvas, "Loading video…");
+            let message = match self.video.status() {
+                VideoStatus::Paused => "Paused · Space to play",
+                VideoStatus::Playing => "Playing · waiting for picture…",
+                _ => "Loading video…",
+            };
+            centered(painter, canvas, message);
         }
     }
 
@@ -1843,12 +1883,15 @@ impl eframe::App for Viewer {
         painter.rect_filled(footer, 0., Color32::from_gray(29));
         let font = FontId::proportional(13.);
         let center_y = footer.center().y;
-        let status_text = if let Some(notice) = &self.notice {
-            notice.clone()
-        } else if self.video_id.is_some() {
-            self.video_status_text()
+        let status_text = if self.video_id.is_some() {
+            let mut text = self.video_status_text();
+            if let Some(notice) = &self.notice {
+                text.push_str("  ·  ");
+                text.push_str(notice);
+            }
+            text
         } else {
-            self.status.clone()
+            self.notice.as_ref().unwrap_or(&self.status).clone()
         };
         let status = painter.layout_no_wrap(status_text, font.clone(), TEXT);
         let mut status_clip = footer;
@@ -2312,6 +2355,78 @@ mod tests {
         assert_eq!(
             file_name(&viewer.album.pages()[viewer.album.active()]),
             "3.png"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slideshow_advances_past_a_video_waiting_to_move() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        std::fs::write(folder.path().join("1.mp4"), b"video")?;
+        std::fs::write(folder.path().join("2.png"), b"image")?;
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        let page = &viewer.album.pages()[0];
+        let path = page.path.clone();
+        viewer.request_mutation(
+            FileMutation::Active {
+                id: page.id,
+                key: '1',
+            },
+            &ctx,
+            |_, held| held == path,
+        );
+        viewer.slideshow = Some(Slideshow {
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            on_top: false,
+            held: false,
+        });
+        assert!(viewer.tick(&ctx, viewer.visible()));
+        assert_eq!(
+            file_name(&viewer.album.pages()[viewer.album.active()]),
+            "2.png"
+        );
+        assert_eq!(std::fs::read(path)?, b"video");
+        Ok(())
+    }
+
+    #[test]
+    fn queued_video_move_does_not_move_a_replacement_file() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let video = folder.path().join("video.mp4");
+        let renamed = folder.path().join("original.mp4");
+        std::fs::write(&video, b"original")?;
+
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        let page = &viewer.album.pages()[0];
+        let path = page.path.clone();
+        viewer.request_mutation(
+            FileMutation::Active {
+                id: page.id,
+                key: '1',
+            },
+            &ctx,
+            |_, held| held == path,
+        );
+        std::fs::rename(&video, &renamed)?;
+        std::fs::write(&video, b"replacement")?;
+        viewer.finish_mutations(&ctx);
+        assert_eq!(std::fs::read(&video)?, b"replacement");
+        assert_eq!(std::fs::read(&renamed)?, b"original");
+        assert!(!sorted.path().join("video.mp4").exists());
+        assert!(
+            viewer
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("changed while waiting")
         );
         Ok(())
     }

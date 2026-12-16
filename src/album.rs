@@ -6,6 +6,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use alhazen_core::{
+    demux::{self, ContainerFormat},
+    source::FileSource,
+};
 use zip::ZipArchive;
 
 pub(crate) const EXTENSIONS: &[&str] = &[
@@ -27,7 +31,12 @@ impl PageKind {
     fn from_path(path: &Path) -> Option<Self> {
         if has_extension(path, EXTENSIONS) {
             Some(Self::Image)
-        } else if has_extension(path, VIDEO_EXTENSIONS) {
+        } else if has_extension(path, VIDEO_EXTENSIONS)
+            && (!has_extension(path, &["ts"])
+                || FileSource::open(path)
+                    .and_then(|mut source| demux::probe(&mut source))
+                    .is_ok_and(|format| matches!(format, Some(ContainerFormat::MpegTs))))
+        {
             Some(Self::Video)
         } else {
             None
@@ -654,12 +663,14 @@ impl Album {
             .ok()
     }
 
-    pub(crate) fn undo_video_sources(&self, id: Option<usize>) -> impl Iterator<Item = &Path> {
+    pub(crate) fn undo_sources(
+        &self,
+        id: Option<usize>,
+    ) -> impl Iterator<Item = (&Path, PageKind)> {
         id.and_then(|id| self.move_batch_index(id))
             .into_iter()
             .flat_map(move |index| &self.history[index].moves)
-            .filter(|moved| moved.page.kind == PageKind::Video)
-            .map(|moved| moved.destination.as_path())
+            .map(|moved| (moved.destination.as_path(), moved.page.kind))
     }
 
     pub(crate) fn undo_batch(&mut self, id: Option<usize>, select_restored: bool) -> BatchResult {
@@ -800,6 +811,36 @@ mod tests {
                 .collect(),
             ..Album::default()
         }
+    }
+
+    #[test]
+    fn ts_sources_do_not_join_the_album_but_transport_streams_do() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        fs::write(folder.path().join("1.png"), [])?;
+        fs::write(folder.path().join("2.ts"), b"export const page = 2;\n")?;
+        let mut packets = [0; 188 * 3];
+        for packet in packets.as_chunks_mut::<188>().0 {
+            packet[0] = 0x47;
+        }
+        let video = folder.path().join("3.TS");
+        fs::write(&video, packets)?;
+        fs::write(folder.path().join("4.png"), [])?;
+        let album = Album::open(&video, false)?;
+        assert_eq!(
+            album
+                .pages()
+                .iter()
+                .map(|page| (page.path.file_name().unwrap().to_str().unwrap(), page.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("1.png", PageKind::Image),
+                ("3.TS", PageKind::Video),
+                ("4.png", PageKind::Image),
+            ]
+        );
+        assert_eq!(album.active(), 1);
+        assert!(Album::open(&folder.path().join("2.ts"), false).is_err());
+        Ok(())
     }
 
     #[test]

@@ -223,17 +223,9 @@ impl Viewer {
         self.status.push_str("  ·  ? help");
     }
 
-    fn open(
-        &mut self,
-        ctx: &Context,
-        frame: Option<&eframe::Frame>,
-        folder: bool,
-    ) -> io::Result<()> {
+    fn open(&mut self, ctx: &Context, frame: &eframe::Frame, folder: bool) -> io::Result<()> {
         self.stop_slideshow(ctx);
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(frame) = frame {
-            dialog = dialog.set_parent(frame);
-        }
+        let mut dialog = rfd::FileDialog::new().set_parent(frame);
         if let Some(dir) = self.album.current_directory() {
             dialog = dialog.set_directory(dir);
         }
@@ -474,7 +466,7 @@ impl Viewer {
         action: Action,
         repeat: bool,
         ctx: &Context,
-        frame: Option<&eframe::Frame>,
+        open_dialog: impl Fn(&mut Self, bool) -> io::Result<()>,
     ) -> bool {
         let g_pending = std::mem::take(&mut self.g_pending);
         match action {
@@ -505,15 +497,16 @@ impl Viewer {
                 self.album.select(visible.start - 1);
                 self.album.select(self.visible().start);
             }
-            Action::Previous if !repeat => {
-                self.prompt_adjacent_archive(ArchiveDirection::Previous);
-                return false;
-            }
             Action::Next if visible.end < self.album.pages().len() => {
                 self.album.select(visible.end)
             }
-            Action::Next if !repeat => {
-                self.prompt_adjacent_archive(ArchiveDirection::Next);
+            Action::Previous | Action::Next if !repeat => {
+                let direction = if matches!(action, Action::Previous) {
+                    ArchiveDirection::Previous
+                } else {
+                    ArchiveDirection::Next
+                };
+                self.prompt_adjacent_archive(direction);
                 return false;
             }
             Action::ShiftSpreadBackward | Action::ShiftSpreadForward if self.spread => {
@@ -546,7 +539,7 @@ impl Viewer {
                     .traverse_jumps(forward, self.spread, self.config.cover);
             }
             Action::OpenFile | Action::OpenFolder => {
-                if let Err(error) = self.open(ctx, frame, matches!(action, Action::OpenFolder)) {
+                if let Err(error) = open_dialog(self, matches!(action, Action::OpenFolder)) {
                     self.notice = Some(format!("Open failed: {error}"));
                 }
             }
@@ -1317,7 +1310,11 @@ impl Viewer {
         });
     }
 
-    fn step_logic(&mut self, ctx: &Context, frame: Option<&eframe::Frame>) {
+    fn step_logic(
+        &mut self,
+        ctx: &Context,
+        open_dialog: impl Fn(&mut Self, bool) -> io::Result<()>,
+    ) {
         let mut changed = false;
         while let Some(message) = self.desktop.poll() {
             self.notice = Some(message);
@@ -1347,7 +1344,7 @@ impl Viewer {
                         self.gallery_key(action, ctx);
                     }
                 } else if let Some((action, repeat)) = Action::from_event(event) {
-                    changed |= self.key(action, repeat, ctx, frame);
+                    changed |= self.key(action, repeat, ctx, &open_dialog);
                 }
                 if !self.help {
                     self.help_scroll = HelpScroll::default();
@@ -1434,7 +1431,7 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        self.step_logic(ctx, Some(frame));
+        self.step_logic(ctx, |viewer, folder| viewer.open(ctx, frame, folder));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1927,7 +1924,7 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                viewer.step_logic(ui.ctx(), None);
+                viewer.step_logic(ui.ctx(), |_, _| panic!("unexpected file dialog"));
                 viewer.show_archive_prompt(ui.ctx());
             })
             .textures_delta

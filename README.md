@@ -31,7 +31,7 @@ Images and videos are sorted together in natural order within each directory (`p
 
 Open a `.zip` or `.cbz` directly or with `o`. Each archive is a separate read-only, image-only album: images in nested directories are included and sorted naturally by their full path inside the archive. Pages are loaded on demand without extracting them to disk, and move shortcuts do not modify the archive. Stored and Deflate-compressed ZIP entries are supported; encrypted archives and RAR files are not. Folder scans include loose images and videos but do not open archives.
 
-Press `j` or `l` again on the last page or spread to ask before opening the next ZIP/CBZ in the same folder, in natural filename order. Choose **Open next file** or press `Enter` after the prompt appears to start on page 1. Holding `Enter` does not confirm. Choose **Cancel** or press `Esc` to stay. No prompt is shown if there is no next archive, and the slideshow still loops within the current archive.
+Press `j` or `l` again on the last page or spread to ask before opening the next ZIP/CBZ in the same folder, or press `h` or `k` again on the first page or spread to ask before opening the previous one, in natural filename order. Choose **Open next file** / **Open previous file** or press `Enter` after the prompt appears to start on page 1. Holding `Enter` does not confirm. Choose **Cancel** or press `Esc` to stay. No prompt is shown if there is no adjacent archive, and the slideshow still loops within the current archive.
 
 | Keys | Action |
 | --- | --- |

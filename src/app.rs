@@ -13,7 +13,9 @@ use eframe::egui::{
 };
 
 use crate::{
-    album::{ARCHIVE_EXTENSIONS, Album, EXTENSIONS, Page, PageKind, VIDEO_EXTENSIONS},
+    album::{
+        ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EXTENSIONS, Page, PageKind, VIDEO_EXTENSIONS,
+    },
     config::{Config, Direction},
     desktop::Desktop,
     dimensions::DimensionLoader,
@@ -694,7 +696,13 @@ impl Viewer {
         }
     }
 
-    fn key(&mut self, action: Action, repeat: bool, ctx: &Context, frame: &eframe::Frame) -> bool {
+    fn key(
+        &mut self,
+        action: Action,
+        repeat: bool,
+        ctx: &Context,
+        open_dialog: impl Fn(&mut Self, bool) -> io::Result<()>,
+    ) -> bool {
         let g_pending = std::mem::take(&mut self.g_pending);
         match action {
             Action::Quit => {
@@ -721,26 +729,20 @@ impl Viewer {
         }
         let visible = self.visible();
         match action {
-            Action::Previous => {
-                return self
-                    .album
-                    .step_display(false, false, self.spread, self.config.cover);
-            }
-            Action::Next
+            Action::Previous | Action::Next => {
+                let forward = matches!(action, Action::Next);
                 if self
                     .album
-                    .step_display(true, false, self.spread, self.config.cover) => {}
-            Action::Next if !repeat => {
-                match self.album.next_archive() {
-                    Ok(path) => {
-                        self.next_archive = path.map(|path| NextArchivePrompt {
-                            path,
-                            shown_at: None,
-                        });
-                    }
-                    Err(error) => {
-                        self.notice = Some(format!("Finding next archive failed: {error}"))
-                    }
+                    .step_display(forward, false, self.spread, self.config.cover)
+                {
+                    return true;
+                }
+                if !repeat {
+                    self.prompt_adjacent_archive(if forward {
+                        ArchiveDirection::Next
+                    } else {
+                        ArchiveDirection::Previous
+                    });
                 }
                 return false;
             }
@@ -1224,7 +1226,7 @@ impl Viewer {
         let Some(slide) = &mut self.slideshow else {
             return false;
         };
-        if self.help || self.next_archive.is_some() {
+        if self.help || self.archive_prompt.is_some() {
             return false;
         }
         let pages = self.album.pages();
@@ -1666,6 +1668,23 @@ impl Viewer {
         ctx: &Context,
         open_dialog: impl Fn(&mut Self, bool) -> io::Result<()>,
     ) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.close_video();
+            return;
+        }
+        let size = ctx.content_rect().size();
+        self.video
+            .set_bounds(vec2(size.x, (size.y - 26.).max(0.)), ctx.pixels_per_point());
+        self.sync_video();
+        if self.video_id.is_some() {
+            self.video.poll();
+            if let Some(warning) = self.video.take_warning() {
+                self.notice = Some(warning);
+            }
+        }
+        self.finish_mutations(ctx);
+        self.sync_video();
+
         let mut changed = false;
         while let Some(message) = self.desktop.poll() {
             self.notice = Some(message);
@@ -1694,8 +1713,17 @@ impl Viewer {
                     if let Some(action) = GalleryAction::from_event(event) {
                         self.gallery_key(action, ctx);
                     }
+                } else if let Some(action) =
+                    VideoAction::from_event(event, !self.help && self.video_id.is_some())
+                {
+                    self.video_key(action);
                 } else if let Some((action, repeat)) = Action::from_event(event) {
-                    changed |= self.key(action, repeat, ctx, &open_dialog);
+                    let changed_action = self.key(action, repeat, ctx, &open_dialog);
+                    if matches!(action, Action::Quit) {
+                        return;
+                    }
+                    changed |= changed_action;
+                    self.sync_video();
                 }
                 if !self.help {
                     self.help_scroll = HelpScroll::default();
@@ -1713,6 +1741,7 @@ impl Viewer {
         self.loader
             .update(ctx, &self.album, visible.clone(), self.config.preload);
         changed |= self.tick(ctx, visible);
+        self.sync_video();
         if changed {
             self.refresh_status(ctx);
         }
@@ -1782,87 +1811,11 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.close_video();
-            return;
-        }
-        let size = ctx.content_rect().size();
-        self.video
-            .set_bounds(vec2(size.x, (size.y - 26.).max(0.)), ctx.pixels_per_point());
-        self.sync_video();
-        if self.video_id.is_some() {
-            self.video.poll();
-            if let Some(warning) = self.video.take_warning() {
-                self.notice = Some(warning);
-            }
-        }
-        self.finish_mutations(ctx);
-        self.sync_video();
-
-        let mut changed = false;
-        while let Some(message) = self.desktop.poll() {
-            self.notice = Some(message);
-        }
-        if self.next_archive.is_none() && self.move_prompt.is_none() {
-            let events = ctx.input(|input| input.events.clone());
-            let copy_key = has_copy_key(&events);
-            let mut copied = false;
-            for event in &events {
-                // Let TextEdit process this frame's input before committing or cancelling.
-                if self.gallery.as_ref().is_some_and(Gallery::is_searching) {
-                    break;
-                }
-                if self.help && self.help_scroll.handle(event) {
-                    continue;
-                }
-                if let Some(action) = ImageAction::from_event(event) {
-                    if !self.help
-                        && !(matches!(event, egui::Event::Copy) && copy_key)
-                        && !(action == ImageAction::CopyImage && copied)
-                    {
-                        self.image_action(action);
-                        copied |= action == ImageAction::CopyImage;
-                    }
-                } else if self.gallery.is_some() {
-                    if let Some(action) = GalleryAction::from_event(event) {
-                        self.gallery_key(action, ctx);
-                    }
-                } else if let Some(action) =
-                    VideoAction::from_event(event, !self.help && self.video_id.is_some())
-                {
-                    self.video_key(action);
-                } else if let Some((action, repeat)) = Action::from_event(event) {
-                    if matches!(action, Action::Quit) {
-                        self.key(action, repeat, ctx, frame);
-                        return;
-                    }
-                    changed |= self.key(action, repeat, ctx, frame);
-                    self.sync_video();
-                }
-                if !self.help {
-                    self.help_scroll = HelpScroll::default();
-                }
-                if self.next_archive.is_some() || self.move_prompt.is_some() {
-                    break;
-                }
-            }
-        }
-        if self.gallery.is_some() {
-            self.update_preview(ctx);
-            return;
-        }
-        let visible = self.visible();
-        self.loader
-            .update(ctx, &self.album, visible.clone(), self.config.preload);
-        changed |= self.tick(ctx, visible);
-        self.sync_video();
-        if changed {
-            self.refresh_status(ctx);
-        }
+        self.step_logic(ctx, |viewer, folder| viewer.open(ctx, frame, folder));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.show_next_archive_prompt(ui.ctx());
+        self.show_archive_prompt(ui.ctx());
         self.show_move_prompt(ui.ctx());
         if self.video_id.is_some() {
             self.video.present(frame);
@@ -2673,6 +2626,7 @@ mod tests {
         viewer.slideshow = Some(Slideshow {
             deadline: Some(Instant::now() - Duration::from_secs(1)),
             on_top: false,
+            held: false,
         });
         step(
             &ctx,

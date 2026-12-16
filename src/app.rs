@@ -112,7 +112,6 @@ struct MovePrompt {
 
 enum FileMutation {
     Active { id: usize, key: char },
-    Selection(MovePrompt),
     Undo(Option<usize>),
 }
 
@@ -120,7 +119,6 @@ impl FileMutation {
     fn touches_video(&self, album: &Album, page: &Page) -> bool {
         match self {
             Self::Active { id, .. } => page.id == *id,
-            Self::Selection(prompt) => prompt.ids.contains(&page.id),
             Self::Undo(batch) => album
                 .undo_video_sources(*batch)
                 .any(|path| path == page.path.as_path()),
@@ -132,9 +130,6 @@ impl FileMutation {
             Self::Active { id, .. } => album
                 .page_by_id(*id)
                 .is_some_and(|page| page.kind == PageKind::Video && holds_file(&page.path)),
-            Self::Selection(prompt) => album
-                .video_pages()
-                .any(|page| prompt.ids.contains(&page.id) && holds_file(&page.path)),
             Self::Undo(batch) => album.undo_video_sources(*batch).any(holds_file),
         }
     }
@@ -451,7 +446,7 @@ impl Viewer {
             self.move_prompt = None;
         } else if modal.inner {
             let prompt = self.move_prompt.take().unwrap();
-            self.queue_mutation(FileMutation::Selection(prompt), ctx);
+            self.move_selection(prompt, ctx, Playback::holds_file);
         } else {
             return;
         }
@@ -485,11 +480,22 @@ impl Viewer {
         self.refresh_status(ctx);
     }
 
-    fn move_selection(&mut self, prompt: MovePrompt, ctx: &Context) {
+    fn move_selection(
+        &mut self,
+        mut prompt: MovePrompt,
+        ctx: &Context,
+        holds_file: impl Fn(&Playback, &Path) -> bool,
+    ) {
+        let count = prompt.ids.len();
+        for page in self.album.video_pages() {
+            if prompt.ids.contains(&page.id) && holds_file(&self.video, &page.path) {
+                prompt.ids.remove(&page.id);
+            }
+        }
+        let held = count - prompt.ids.len();
         let mut focus = self.gallery_focus();
         let leading = focus.map_or(&[][..], |(index, _)| &self.album.pages()[..index]);
         let leading_ids: HashSet<_> = leading.iter().map(|page| page.id).collect();
-        let count = prompt.ids.len();
         let result = self.album.move_selected(&prompt.ids, &prompt.destination);
         if let Some((index, _)) = &mut focus {
             *index -= result
@@ -499,10 +505,19 @@ impl Viewer {
                 .count();
         }
         self.refresh_after_move(&result.ids, focus, ctx);
-        self.notice = Some(if let Some(error) = result.error {
-            format!("Moved {}/{}: {error}", result.ids.len(), count)
-        } else {
-            format!("Moved {}  ·  u to undo", result.ids.len())
+        self.notice = Some(match (held, result.error) {
+            (0, None) => format!("Moved {}  ·  u to undo", result.ids.len()),
+            (0, Some(error)) => format!("Moved {}/{}: {error}", result.ids.len(), count),
+            (_, None) => format!(
+                "Moved {}/{}: {held} video file(s) still in use",
+                result.ids.len(),
+                count
+            ),
+            (_, Some(error)) => format!(
+                "Moved {}/{}: {held} video file(s) still in use; {error}",
+                result.ids.len(),
+                count
+            ),
         });
     }
 
@@ -557,7 +572,6 @@ impl Viewer {
 
     fn apply_mutation(&mut self, mutation: FileMutation, deferred: bool, ctx: &Context) {
         match mutation {
-            FileMutation::Selection(prompt) => self.move_selection(prompt, ctx),
             FileMutation::Undo(batch) => self.undo_move(batch, deferred, ctx),
             FileMutation::Active { id, key } => {
                 let focus = self.gallery_focus();
@@ -631,10 +645,12 @@ impl Viewer {
                 }
             }
             VideoAction::Seek(seconds) => {
-                if matches!(self.video.status(), VideoStatus::Ended) {
-                    self.video_playing = false;
+                let ended = matches!(self.video.status(), VideoStatus::Ended);
+                let resume = ended && self.slideshow.as_ref().is_some_and(|slide| !slide.held);
+                if ended {
+                    self.video_playing = resume;
                 }
-                self.video.seek_relative(f64::from(seconds));
+                self.video.seek_relative(f64::from(seconds), resume);
             }
             VideoAction::Volume(step) => {
                 self.volume = self.volume.saturating_add_signed(step * 5).min(100);
@@ -2290,6 +2306,48 @@ mod tests {
     }
 
     #[test]
+    fn gallery_batch_moves_and_undoes_images_while_a_video_is_held() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let video = folder.path().join("1.mp4");
+        std::fs::write(&video, b"video")?;
+        for name in ["2.png", "3.png"] {
+            std::fs::write(folder.path().join(name), name.as_bytes())?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.enter_gallery(&ctx);
+        let held = viewer.album.pages()[0].path.clone();
+        viewer.move_selection(
+            MovePrompt {
+                destination: sorted.path().to_owned(),
+                ids: viewer.album.pages().iter().map(|page| page.id).collect(),
+                hidden: 0,
+                shown_at: None,
+            },
+            &ctx,
+            |_, path| path == held,
+        );
+        assert_eq!(std::fs::read(&video)?, b"video");
+        assert!(viewer.notice.as_deref().unwrap().contains("Moved 2/3"));
+        for name in ["2.png", "3.png"] {
+            assert!(!folder.path().join(name).exists());
+            assert_eq!(std::fs::read(sorted.path().join(name))?, name.as_bytes());
+        }
+        viewer.gallery_key(GalleryAction::Undo, &ctx);
+        for name in ["2.png", "3.png"] {
+            assert_eq!(std::fs::read(folder.path().join(name))?, name.as_bytes());
+            assert!(!sorted.path().join(name).exists());
+        }
+        assert_eq!(std::fs::read(&video)?, b"video");
+        Ok(())
+    }
+
+    #[test]
     fn gallery_selection_round_trip_and_batch_confirmation() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let sorted = tempfile::tempdir()?;
@@ -2342,7 +2400,7 @@ mod tests {
         viewer.gallery_key(GalleryAction::Move('1'), &ctx);
         let prompt = viewer.move_prompt.take().unwrap();
         viewer.gallery.as_mut().unwrap().clear_selection();
-        viewer.move_selection(prompt, &ctx);
+        viewer.move_selection(prompt, &ctx, Playback::holds_file);
         assert_eq!(viewer.album.pages().len(), 3);
         assert_eq!(viewer.gallery.as_ref().unwrap().current(3), Some(1));
         assert!(viewer.gallery.as_ref().unwrap().selected_ids().is_empty());

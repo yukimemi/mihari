@@ -121,6 +121,7 @@ struct Exchange {
     control: Control,
     settings: Settings,
     output: Output,
+    read_deadline: Option<Instant>,
     held_files: Vec<(u64, Arc<Path>)>,
     dirty: bool,
     shutdown: bool,
@@ -151,6 +152,7 @@ impl Exchange {
             seek: None,
         };
         self.output = Output::default();
+        self.read_deadline = None;
     }
 
     fn seek(&mut self, seek: Seek, play: bool) {
@@ -186,6 +188,8 @@ impl Exchange {
     }
 }
 
+const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct LoadDeadline {
     until: Instant,
     error: &'static str,
@@ -194,7 +198,7 @@ struct LoadDeadline {
 impl LoadDeadline {
     fn new(error: &'static str) -> Self {
         Self {
-            until: Instant::now() + Duration::from_secs(10),
+            until: Instant::now() + LOAD_TIMEOUT,
             error,
         }
     }
@@ -296,9 +300,9 @@ impl Playback {
         self.seek(Seek::To(0.0), true);
     }
 
-    pub(crate) fn seek_relative(&mut self, seconds: f64) {
+    pub(crate) fn seek_relative(&mut self, seconds: f64, play: bool) {
         if seconds.is_finite() && seconds != 0.0 {
-            self.seek(Seek::By(seconds), false);
+            self.seek(Seek::By(seconds), play);
         }
     }
 
@@ -337,17 +341,22 @@ impl Playback {
     /// Drain the latest state in `App::logic`, including when the viewport is not painting.
     pub(crate) fn poll(&mut self) {
         let mut state = self.mailbox.state.lock().unwrap();
-        if let Some(status) = state.output.status.take() {
-            if status == VideoStatus::Loading {
-                self.load_deadline
-                    .get_or_insert_with(|| LoadDeadline::new("Video buffering timed out"));
-            } else {
-                self.load_deadline = None;
+        match state.output.status.take() {
+            Some(status @ VideoStatus::Error(_)) => {
+                drop(state);
+                self.select(Selection::Close, false, status);
+                return;
             }
-            if matches!(status, VideoStatus::Error(_)) {
-                self.visible = None;
+            Some(status) => {
+                if status == VideoStatus::Loading {
+                    self.load_deadline
+                        .get_or_insert_with(|| LoadDeadline::new("Video buffering timed out"));
+                } else {
+                    self.load_deadline = None;
+                }
+                self.status = status;
             }
-            self.status = status;
+            None => {}
         }
         self.position = state.output.position;
         self.duration = state.output.duration;
@@ -471,7 +480,7 @@ fn run(
         let Some((media, session)) = &mut active else {
             continue;
         };
-        let (generation, settings, control) = {
+        let (generation, settings, control, read_timed_out) = {
             let mut state = mailbox.state.lock().unwrap();
             if state.shutdown || state.generation.media != *media {
                 continue;
@@ -480,13 +489,19 @@ fn run(
                 state.generation,
                 state.settings,
                 std::mem::take(&mut state.control),
+                state
+                    .read_deadline
+                    .is_some_and(|until| until <= Instant::now()),
             )
         };
         let (sample, delay) = match session {
-            Ok(session) => session.tick(generation, settings, control),
-            Err(error) => (
+            Ok(session) if !read_timed_out => session.tick(generation, settings, control),
+            terminal => (
                 Output {
-                    status: Some(VideoStatus::Error(error.clone())),
+                    status: Some(VideoStatus::Error(match terminal {
+                        Ok(_) => "Video file read timed out".into(),
+                        Err(error) => error.clone(),
+                    })),
                     ..Default::default()
                 },
                 None,
@@ -556,6 +571,13 @@ impl FileLease {
         let state = self.mailbox.state.lock().unwrap();
         !state.shutdown && state.generation.media == self.media
     }
+
+    fn set_read_deadline(&self, deadline: Option<Instant>) {
+        let mut state = self.mailbox.state.lock().unwrap();
+        if state.generation.media == self.media {
+            state.read_deadline = deadline;
+        }
+    }
 }
 
 impl Drop for FileLease {
@@ -577,7 +599,6 @@ struct Session {
     display_size: Option<[u32; 2]>,
     rotation: Rotation,
     last_frame: Option<Arc<[u8]>>,
-    seen_frame: bool,
     last_status: Option<(Generation, VideoStatus)>,
 }
 
@@ -622,7 +643,6 @@ impl Session {
                 ..Default::default()
             },
             last_frame: None,
-            seen_frame: false,
             last_status: None,
         })
     }
@@ -665,7 +685,6 @@ impl Session {
             };
             self.player
                 .seek(seek.target(self.player.position(), self.duration));
-            self.seen_frame = false;
         }
         if let Some(playing) = control.playing {
             if !playing {
@@ -687,7 +706,6 @@ impl Session {
                 .is_none_or(|last| !Arc::ptr_eq(last, &bgra)) =>
             {
                 self.last_frame = Some(Arc::clone(&bgra));
-                self.seen_frame = true;
                 let size = [width, height];
                 let mut display_size = self.display_size.unwrap_or(size);
                 if self.rotation.swaps_axes() {
@@ -711,11 +729,9 @@ impl Session {
         let status = match self.player.state() {
             PlayerState::Loading | PlayerState::Buffering => VideoStatus::Loading,
             PlayerState::Playing => VideoStatus::Playing,
-            // A paused clip with leading audio can have a decoded frame whose timestamp
-            // is still ahead of the clock. It is ready to play even if no frame is due yet.
-            PlayerState::Paused
-                if self.seen_frame || (generation.seek == 0 && self.decoded_video()) =>
-            {
+            // A seek while paused can leave the first new picture ahead of the frozen audio
+            // clock. Watch actual file I/O, rather than requiring the picture to be presented.
+            PlayerState::Paused if generation.seek != 0 || self.decoded_video() => {
                 VideoStatus::Paused
             }
             PlayerState::Paused => VideoStatus::Loading,
@@ -883,14 +899,8 @@ impl TrackedDemuxer {
         self.replay_skip = self.prefix.len();
         Ok(())
     }
-}
 
-impl Demuxer for TrackedDemuxer {
-    fn streams(&self) -> &[StreamInfo] {
-        self.demuxer.streams()
-    }
-
-    fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
+    fn read_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
         if std::mem::take(&mut self.checking_start)
             && let Some(video_id) = self.verify_track
         {
@@ -914,13 +924,31 @@ impl Demuxer for TrackedDemuxer {
             }
         }
     }
+}
+
+impl Demuxer for TrackedDemuxer {
+    fn streams(&self) -> &[StreamInfo] {
+        self.demuxer.streams()
+    }
+
+    fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
+        self.lease
+            .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
+        let result = self.read_packet();
+        self.lease.set_read_deadline(None);
+        result
+    }
 
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
         self.prefix.clear();
         self.replay_skip = 0;
         self.seek_target = Some(target);
         self.checking_start = self.verify_track.is_some();
-        self.demuxer.seek(target)
+        self.lease
+            .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
+        let result = self.demuxer.seek(target);
+        self.lease.set_read_deadline(None);
+        result
     }
 
     fn metadata(&self) -> Option<&Metadata> {
@@ -1084,6 +1112,7 @@ mod tests {
         streams: [StreamInfo; 1],
         read_gate: Option<Gate>,
         seek_gate: Option<Gate>,
+        block_after_first: bool,
         first: bool,
         tail: Option<Duration>,
     }
@@ -1097,6 +1126,7 @@ mod tests {
                 streams: [stream],
                 read_gate: None,
                 seek_gate: None,
+                block_after_first: false,
                 first: true,
                 tail: None,
             }
@@ -1116,7 +1146,9 @@ mod tests {
         }
 
         fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
-            block_at(&mut self.read_gate);
+            if !self.first || !self.block_after_first {
+                block_at(&mut self.read_gate);
+            }
             let pts = if std::mem::take(&mut self.first) {
                 Some(Duration::ZERO)
             } else {
@@ -1381,7 +1413,7 @@ mod tests {
                     .is_some()
         });
 
-        playback.seek_relative(30.0);
+        playback.seek_relative(30.0, false);
         blocked.recv_timeout(Duration::from_secs(4))?;
         playback.load_deadline.as_mut().unwrap().until = Instant::now();
         playback.poll();
@@ -1405,6 +1437,96 @@ mod tests {
         assert!(playback.holds_file(path));
         resume.send(())?;
         wait_for(|| !playback.holds_file(path));
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_read_times_out_even_while_backend_reports_playing() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let path = Path::new("stalled-during-playback.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            Session::with_demuxer(
+                lease,
+                Box::new(TestVideo {
+                    read_gate: gate.lock().unwrap().take(),
+                    block_after_first: true,
+                    ..Default::default()
+                }),
+                bounds,
+                Rotation::None,
+            )
+        })?;
+        playback.open(path, true);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Playing
+                && playback
+                    .mailbox
+                    .state
+                    .lock()
+                    .unwrap()
+                    .output
+                    .frame
+                    .is_some()
+        });
+        playback.mailbox.state.lock().unwrap().read_deadline = Some(Instant::now());
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Error("Video file read timed out".into())
+        });
+        assert!(playback.holds_file(path));
+        resume.send(())?;
+        wait_for(|| !playback.holds_file(path));
+        Ok(())
+    }
+
+    #[test]
+    fn paused_seek_can_wait_for_a_picture_ahead_of_the_clock() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            Session::with_demuxer(
+                lease,
+                Box::new(TestVideo {
+                    seek_gate: gate.lock().unwrap().take(),
+                    tail: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }),
+                bounds,
+                Rotation::None,
+            )
+        })?;
+        playback.open(Path::new("paused.webm"), false);
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Paused
+        });
+
+        playback.seek_relative(5.0, false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        wait_for(|| {
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .status
+                .is_some()
+        });
+        playback.load_deadline.as_mut().unwrap().until = Instant::now();
+        playback.poll();
+        assert_eq!(playback.status(), &VideoStatus::Paused);
+        resume.send(())?;
+        playback.set_playing(true);
+        wait_for(|| {
+            playback.poll();
+            matches!(playback.status(), VideoStatus::Playing | VideoStatus::Ended)
+        });
         Ok(())
     }
 

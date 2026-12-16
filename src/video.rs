@@ -176,13 +176,13 @@ impl Exchange {
     }
 }
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Playback {
     ctx: egui::Context,
     mailbox: Arc<Mailbox>,
     selected: bool,
-    open_deadline: Option<Instant>,
+    startup_deadline: Option<Instant>,
     status: VideoStatus,
     position: Duration,
     duration: Option<Duration>,
@@ -210,7 +210,7 @@ impl Playback {
             ctx,
             mailbox,
             selected: false,
-            open_deadline: None,
+            startup_deadline: None,
             status: VideoStatus::Idle,
             position: Duration::ZERO,
             duration: None,
@@ -236,7 +236,7 @@ impl Playback {
 
     fn select(&mut self, selection: Selection, playing: bool, status: VideoStatus) {
         self.selected = matches!(&selection, Selection::Open(_));
-        self.open_deadline = self.selected.then(|| Instant::now() + OPEN_TIMEOUT);
+        self.startup_deadline = self.selected.then(|| Instant::now() + STARTUP_TIMEOUT);
         let mut state = self.mailbox.state.lock().unwrap();
         state.select(selection, playing);
         self.mailbox.notify(&mut state);
@@ -313,7 +313,9 @@ impl Playback {
     pub(crate) fn poll(&mut self) {
         let mut state = self.mailbox.state.lock().unwrap();
         if let Some(status) = state.output.status.take() {
-            self.open_deadline = None;
+            if status != VideoStatus::Loading {
+                self.startup_deadline = None;
+            }
             if matches!(status, VideoStatus::Error(_)) {
                 self.visible_size = None;
             }
@@ -325,13 +327,13 @@ impl Playback {
             self.warning = Some(warning);
         }
         drop(state);
-        if let Some(deadline) = self.open_deadline {
+        if let Some(deadline) = self.startup_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.select(
                     Selection::Close,
                     false,
-                    VideoStatus::Error("Opening the video timed out".into()),
+                    VideoStatus::Error("Video startup timed out".into()),
                 );
             } else {
                 self.ctx.request_repaint_after(remaining);
@@ -671,7 +673,13 @@ impl Session {
         let status = match self.player.state() {
             PlayerState::Loading | PlayerState::Buffering => VideoStatus::Loading,
             PlayerState::Playing => VideoStatus::Playing,
-            PlayerState::Paused if self.seen_frame => VideoStatus::Paused,
+            // A paused clip with leading audio can have a decoded frame whose timestamp
+            // is still ahead of the clock. It is ready to play even if no frame is due yet.
+            PlayerState::Paused
+                if self.seen_frame || (generation.seek == 0 && self.decoded_video()) =>
+            {
+                VideoStatus::Paused
+            }
             PlayerState::Paused => VideoStatus::Loading,
             PlayerState::Ended if self.decoded_video() => VideoStatus::Ended,
             PlayerState::Ended => VideoStatus::Error("No video frames could be decoded".into()),
@@ -1208,11 +1216,50 @@ mod tests {
         })?;
         playback.open(path, true);
         blocked.recv_timeout(Duration::from_secs(4))?;
-        playback.open_deadline = Some(Instant::now());
+        playback.startup_deadline = Some(Instant::now());
         playback.poll();
-        let expired = VideoStatus::Error("Opening the video timed out".into());
+        let expired = VideoStatus::Error("Video startup timed out".into());
         assert_eq!(playback.status(), &expired);
         assert!(playback.holds_file(path));
+        resume.send(())?;
+        wait_for(|| !playback.holds_file(path));
+        playback.poll();
+        assert_eq!(playback.status(), &expired);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_first_packet_expires_after_worker_reports_loading() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let path = Path::new("stalled-first-packet.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
+            stream.width = 32;
+            stream.height = 32;
+            Session::with_demuxer(
+                lease,
+                Box::new(TestVideo {
+                    streams: [stream],
+                    block: gate.lock().unwrap().take(),
+                    first: true,
+                }),
+                bounds,
+            )
+        })?;
+        playback.open(path, true);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        wait_for(|| {
+            playback.mailbox.state.lock().unwrap().output.status == Some(VideoStatus::Loading)
+        });
+
+        playback.startup_deadline = Some(Instant::now());
+        playback.poll();
+        let expired = VideoStatus::Error("Video startup timed out".into());
+        assert_eq!(playback.status(), &expired);
+        assert!(playback.holds_file(path));
+
         resume.send(())?;
         wait_for(|| !playback.holds_file(path));
         playback.poll();

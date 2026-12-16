@@ -107,6 +107,7 @@ struct Output {
 struct Exchange {
     generation: Generation,
     selection: Option<Selection>,
+    opened: Option<(u64, Result<Session, String>)>,
     control: Control,
     settings: Settings,
     output: Output,
@@ -194,7 +195,7 @@ impl Playback {
 
     fn spawn(
         ctx: egui::Context,
-        open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String> + Send + 'static,
+        open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String> + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let mailbox = Arc::new(Mailbox::default());
         thread::Builder::new().name("mihari-video".into()).spawn({
@@ -370,12 +371,13 @@ fn physical_bounds(size_in_points: egui::Vec2, pixels_per_point: f32, limit: u32
 fn run(
     mailbox: &Arc<Mailbox>,
     ctx: &egui::Context,
-    open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String>,
+    open: impl Fn(FileLease, (u32, u32)) -> Result<Session, String> + Send + Sync + 'static,
 ) {
+    let open = Arc::new(open);
     let mut active: Option<(u64, Result<Session, String>)> = None;
     let mut again = None;
     loop {
-        let selection = {
+        let (selection, opened) = {
             let state = mailbox.state.lock().unwrap();
             let mut state = if let Some(delay) = again.take() {
                 mailbox
@@ -389,40 +391,31 @@ fn run(
                     .wait_while(state, |state| !state.dirty)
                     .unwrap()
             };
+            let opened = state.opened.take();
             if state.shutdown {
+                drop(state);
+                drop(opened);
                 break;
             }
             state.dirty = false;
-            state
+            let selection = state
                 .selection
                 .take()
-                .map(|selection| (state.generation.media, selection))
+                .map(|selection| (state.generation.media, selection));
+            (selection, opened)
         };
         if let Some((media, selection)) = selection {
             drop(active.take());
-            if let Selection::Open(path) = selection {
-                let mut state = mailbox.state.lock().unwrap();
-                if state.shutdown || state.generation.media != media {
-                    continue;
-                }
-                let bounds = state.settings.bounds;
-                // Bound the number of demuxers whose OS reads can outlive their player.
-                let session = if state.held_files.len() >= MAX_OPEN_FILES {
-                    Err("Previous video files are still waiting for disk reads".to_owned())
-                } else {
-                    let path = Arc::<Path>::from(path);
-                    state.held_files.push((media, Arc::clone(&path)));
-                    let lease = FileLease {
-                        mailbox: Arc::clone(mailbox),
-                        ctx: ctx.clone(),
-                        media,
-                        path,
-                    };
-                    drop(state);
-                    open(lease, bounds)
-                };
-                active = Some((media, session));
+            if let Selection::Open(path) = selection
+                && let Err(error) = start_open(mailbox, ctx, media, path, Arc::clone(&open))
+            {
+                active = Some((media, Err(error)));
             }
+        }
+        if let Some((media, session)) = opened
+            && mailbox.state.lock().unwrap().generation.media == media
+        {
+            active = Some((media, session));
         }
 
         let Some((media, session)) = &mut active else {
@@ -457,6 +450,49 @@ fn run(
 }
 
 const MAX_OPEN_FILES: usize = 4;
+
+fn start_open(
+    mailbox: &Arc<Mailbox>,
+    ctx: &egui::Context,
+    media: u64,
+    path: PathBuf,
+    open: Arc<impl Fn(FileLease, (u32, u32)) -> Result<Session, String> + Send + Sync + 'static>,
+) -> Result<(), String> {
+    let mut state = mailbox.state.lock().unwrap();
+    if state.shutdown || state.generation.media != media {
+        return Ok(());
+    }
+    // Bound both concurrent probes and demuxers detached while blocked in OS reads.
+    if state.held_files.len() >= MAX_OPEN_FILES {
+        return Err("Previous video files are still waiting for disk reads".to_owned());
+    }
+    let bounds = state.settings.bounds;
+    let path = Arc::<Path>::from(path);
+    state.held_files.push((media, Arc::clone(&path)));
+    drop(state);
+    let lease = FileLease {
+        mailbox: Arc::clone(mailbox),
+        ctx: ctx.clone(),
+        media,
+        path,
+    };
+    let mailbox = Arc::clone(mailbox);
+    thread::Builder::new()
+        .name("mihari-video-open".into())
+        .spawn(move || {
+            if !lease.is_current() {
+                return;
+            }
+            let session = open(lease, bounds);
+            let mut state = mailbox.state.lock().unwrap();
+            if !state.shutdown && state.generation.media == media {
+                state.opened = Some((media, session));
+                mailbox.notify(&mut state);
+            }
+        })
+        .map_err(|error| format!("Could not start video open: {error}"))?;
+    Ok(())
+}
 
 struct FileLease {
     mailbox: Arc<Mailbox>,
@@ -497,6 +533,9 @@ struct Session {
 impl Session {
     fn open(lease: FileLease, bounds: (u32, u32)) -> Result<Self, String> {
         let demuxer = open_demuxer(&lease.path).map_err(|error| error.to_string())?;
+        if !lease.is_current() {
+            return Err("Video selection changed".into());
+        }
         Self::with_demuxer(lease, demuxer, bounds)
     }
 
@@ -518,6 +557,8 @@ impl Session {
             Box::new(TrackedDemuxer {
                 demuxer,
                 verify_track,
+                checking_start: verify_track.is_some(),
+                found_video: false,
                 prefix: VecDeque::new(),
                 update: None,
                 lease,
@@ -674,6 +715,8 @@ fn open_demuxer(path: &Path) -> alhazen_core::Result<Box<dyn Demuxer>> {
 struct TrackedDemuxer {
     demuxer: Box<dyn Demuxer>,
     verify_track: Option<u32>,
+    checking_start: bool,
+    found_video: bool,
     prefix: VecDeque<(Packet, Option<StreamInfo>)>,
     update: Option<StreamInfo>,
     // Drop after the demuxer closes the source, even if Player::drop detached its thread.
@@ -681,35 +724,36 @@ struct TrackedDemuxer {
 }
 
 impl TrackedDemuxer {
-    fn verify_start(&mut self) -> alhazen_core::Result<()> {
-        let Some(video_id) = self.verify_track.take() else {
-            return Ok(());
-        };
+    fn verify_start(&mut self, video_id: u32) -> alhazen_core::Result<()> {
         let mut bytes = 0usize;
-        let mut replay = true;
-        // Don't pass leading audio into alhazen before knowing that the selected video track
-        // has a packet. Otherwise its paused audio buffers can prevent the demuxer reaching EOF.
+        let mut keep_lead_in = true;
+        // The audio queue can fill before the first image starts the clock. Keep ordinary
+        // lead-in, but skip an oversized one instead of rewinding into the same deadlock.
         while self.lease.is_current() {
-            let packet = self.demuxer.next_packet()?.ok_or_else(|| {
-                alhazen_core::Error::Decode("No video frames could be decoded".into())
-            })?;
-            let video = packet.stream == video_id;
+            let Some(packet) = self.demuxer.next_packet()? else {
+                self.prefix.clear();
+                return if self.found_video {
+                    Ok(())
+                } else {
+                    Err(alhazen_core::Error::Decode(
+                        "No video frames could be decoded".into(),
+                    ))
+                };
+            };
             let update = self.demuxer.take_stream_update();
-            if replay {
+            if packet.stream == video_id {
+                self.prefix.push_back((packet, update));
+                self.found_video = true;
+                return Ok(());
+            }
+            if keep_lead_in {
                 bytes = bytes.saturating_add(packet.data.len());
-                if self.prefix.len() == 64 || bytes > 1024 * 1024 {
-                    // Reopen from byte zero only for unusually large pre-roll; don't retain it.
+                if self.prefix.len() == 16 || bytes > 1024 * 1024 {
                     self.prefix.clear();
-                    replay = false;
+                    keep_lead_in = false;
                 } else {
                     self.prefix.push_back((packet, update));
                 }
-            }
-            if video {
-                if !replay {
-                    self.demuxer = open_demuxer(&self.lease.path)?;
-                }
-                return Ok(());
             }
         }
         Err(alhazen_core::Error::Decode(
@@ -724,7 +768,11 @@ impl Demuxer for TrackedDemuxer {
     }
 
     fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
-        self.verify_start()?;
+        if std::mem::take(&mut self.checking_start)
+            && let Some(video_id) = self.verify_track
+        {
+            self.verify_start(video_id)?;
+        }
         if let Some((packet, update)) = self.prefix.pop_front() {
             self.update = update;
             Ok(Some(packet))
@@ -736,8 +784,8 @@ impl Demuxer for TrackedDemuxer {
     }
 
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
-        self.verify_start()?;
         self.prefix.clear();
+        self.checking_start = self.verify_track.is_some();
         self.demuxer.seek(target)
     }
 
@@ -875,8 +923,12 @@ mod tests {
 
     use super::*;
 
-    fn wait_for(mut check: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+    fn wait_for(check: impl FnMut() -> bool) {
+        wait_for_within(Duration::from_secs(4), check);
+    }
+
+    fn wait_for_within(limit: Duration, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
         while !check() {
             assert!(
                 Instant::now() < deadline,
@@ -885,6 +937,12 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    // A 32x32 red VP8 keyframe.
+    const VP8_FRAME: &[u8] = b"\x10\x03\x00\x9d\x01\x2a\x20\x00\x20\x00\x00\x47\x08\x85\x85\x88\
+        \x99\x84\x88\x02\x02\x02\x75\xaa\x03\xf8\x03\xfa\x02\x08\x59\x2e\x90\
+        \x70\xfe\xfd\x6e\xf3\xff\xe4\x6f\xe3\xe7\x46\xff\xc8\xe3\xff\xfc\x4a\
+        \x9e\xe3\x89\xe3\xff\xfc\x46\x80";
 
     struct TestVideo {
         streams: [StreamInfo; 1],
@@ -902,16 +960,11 @@ mod tests {
                 started.send(()).unwrap();
                 let _ = resume.recv();
             }
-            // A 32x32 red VP8 keyframe.
             Ok(std::mem::take(&mut self.first).then(|| Packet {
                 stream: 1,
                 pts: Duration::ZERO,
                 keyframe: true,
-                data: b"\x10\x03\x00\x9d\x01\x2a\x20\x00\x20\x00\x00\x47\x08\x85\x85\x88\
-                    \x99\x84\x88\x02\x02\x02\x75\xaa\x03\xf8\x03\xfa\x02\x08\x59\x2e\x90\
-                    \x70\xfe\xfd\x6e\xf3\xff\xe4\x6f\xe3\xe7\x46\xff\xc8\xe3\xff\xfc\x4a\
-                    \x9e\xe3\x89\xe3\xff\xfc\x46\x80"
-                    .to_vec(),
+                data: VP8_FRAME.to_vec(),
                 generation: 0,
             }))
         }
@@ -971,7 +1024,58 @@ mod tests {
         Ok(())
     }
 
-    fn audio_without_video() -> Vec<u8> {
+    #[test]
+    fn subsequent_video_decodes_while_old_probe_is_still_blocked() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some(stop_waiting));
+        let old = Path::new("stalled.webm");
+        let new = Path::new("next.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            if &*lease.path == old {
+                let receiver = gate.lock().unwrap().take().unwrap();
+                started.send(()).unwrap();
+                let _ = receiver.recv();
+                return Err("stale probe error".into());
+            }
+            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
+            stream.width = 32;
+            stream.height = 32;
+            Session::with_demuxer(
+                lease,
+                Box::new(TestVideo {
+                    streams: [stream],
+                    block: None,
+                    first: true,
+                }),
+                bounds,
+            )
+        })?;
+        playback.open(old, false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        playback.open(new, false);
+        wait_for(|| {
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .frame
+                .is_some()
+        });
+        assert!(playback.holds_file(old));
+        resume.send(())?;
+        wait_for(|| !playback.holds_file(old));
+        playback.poll();
+        assert!(matches!(
+            playback.status(),
+            VideoStatus::Paused | VideoStatus::Ended
+        ));
+        Ok(())
+    }
+
+    fn webm_with_audio_lead_in(with_video: bool) -> Vec<u8> {
         fn element(id: &[u8], payload: &[u8], out: &mut Vec<u8>) {
             out.extend_from_slice(id);
             if payload.len() < 127 {
@@ -984,7 +1088,7 @@ mod tests {
 
         let mut webm = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm".to_vec();
         let mut segment = Vec::new();
-        let tracks = b"\xae\x95\xd7\x81\x01\x83\x81\x01\x86\x85V_VP9\
+        let tracks = b"\xae\x95\xd7\x81\x01\x83\x81\x01\x86\x85V_VP8\
             \xe0\x86\xb0\x81\x20\xba\x81\x20\
             \xae\xaf\xd7\x81\x02\x83\x81\x02\x86\x86A_OPUS\
             \x63\xa2\x93OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00\
@@ -1000,6 +1104,12 @@ mod tests {
                 &mut cluster,
             );
         }
+        if with_video {
+            let [hi, lo] = (512i16 * 20).to_be_bytes();
+            let mut block = vec![0x81, hi, lo, 0x80];
+            block.extend_from_slice(VP8_FRAME);
+            element(b"\xa3", &block, &mut cluster);
+        }
         element(b"\x1f\x43\xb6\x75", &cluster, &mut segment);
         element(b"\x18\x53\x80\x67", &segment, &mut webm);
         webm
@@ -1009,7 +1119,7 @@ mod tests {
     fn audio_only_packets_with_a_declared_video_track_are_a_playback_error() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("audio-with-empty-video.webm");
-        std::fs::write(&path, audio_without_video())?;
+        std::fs::write(&path, webm_with_audio_lead_in(false))?;
         let mut player = Playback::new(egui::Context::default())?;
         player.open(&path, true);
         wait_for(|| {
@@ -1024,6 +1134,27 @@ mod tests {
                 assert_ne!(player.status(), &VideoStatus::Ended);
                 false
             }
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn large_audio_lead_in_does_not_prevent_decoding_the_first_video_frame() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("long-lead-in.webm");
+        std::fs::write(&path, webm_with_audio_lead_in(true))?;
+        let mut player = Playback::new(egui::Context::default())?;
+        player.open(&path, true);
+        // The first picture is timestamped at 10.24s, even when the lead-in audio was skipped.
+        wait_for_within(Duration::from_secs(14), || {
+            player.poll();
+            assert!(
+                !matches!(player.status(), VideoStatus::Error(_)),
+                "{:?}",
+                player.status()
+            );
+            // Check that the clip actually presented a frame, not just left Loading.
+            player.mailbox.state.lock().unwrap().output.frame.is_some()
         });
         Ok(())
     }

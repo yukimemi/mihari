@@ -1,4 +1,3 @@
-# Owned by Mihari: the shared desktop release template has no build prerequisite hook.
 name: Desktop Release
 
 on:
@@ -29,7 +28,6 @@ jobs:
             os: macos-latest
     steps:
       - uses: actions/checkout@v6.1.0
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -88,7 +86,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.1.0
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
       - name: Set up build dependencies
         if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}

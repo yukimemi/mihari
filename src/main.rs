@@ -13,6 +13,7 @@ mod thumb_disk;
 mod thumbnail;
 mod update;
 mod video;
+mod video_rotation;
 
 use std::{path::PathBuf, process::ExitCode};
 

@@ -22,6 +22,7 @@ use crate::{
     loader::Loader,
     thumbnail::ThumbnailLoader,
     video::{Playback, VideoStatus},
+    video_rotation::Rotation,
 };
 
 const BACKGROUND: Color32 = Color32::from_gray(18);
@@ -1233,15 +1234,40 @@ impl Viewer {
                 text,
                 TEXT,
             );
-        } else if let Some((id, [width, height])) = self.video.texture() {
+        } else if let Some((id, [width, height], rotation)) = self.video.texture() {
             let size = vec2(width as f32, height as f32);
             let scale = (canvas.width() / size.x).min(canvas.height() / size.y);
-            painter.image(
-                id,
-                Rect::from_center_size(canvas.center(), size * scale),
-                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            let rect = Rect::from_center_size(canvas.center(), size * scale);
+            let uv = [pos2(0., 0.), pos2(1., 0.), pos2(1., 1.), pos2(0., 1.)];
+            let indices = match rotation {
+                Rotation::None => {
+                    painter.image(id, rect, Rect::from_min_max(uv[0], uv[2]), Color32::WHITE);
+                    return;
+                }
+                Rotation::Clockwise => [3, 0, 1, 2],
+                Rotation::HalfTurn => [2, 3, 0, 1],
+                Rotation::CounterClockwise => [1, 2, 3, 0],
+            };
+            let mut mesh = egui::Mesh::with_texture(id);
+            let positions = [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
+            mesh.vertices
+                .extend(
+                    positions
+                        .into_iter()
+                        .zip(indices)
+                        .map(|(pos, i)| egui::epaint::Vertex {
+                            pos,
+                            uv: uv[i],
+                            color: Color32::WHITE,
+                        }),
+                );
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
         } else {
             centered(painter, canvas, "Loading video…");
         }

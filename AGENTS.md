@@ -446,4 +446,4 @@ to check.
 
 ### Mihari build workflows
 
-Mihari owns `.github/workflows/ci.yml` and `.github/workflows/gui-release.yml`; their entries in `.kata/applied.toml` are `ignored = true`. Both call `.github/actions/build-prerequisites` before compiling because the shared templates do not provide a prerequisite hook. Keep the existing CI check names and release archive layout when updating these workflows. The auto-tag workflow remains kata-managed.
+The kata-managed `.github/workflows/ci.yml` and `.github/workflows/gui-release.yml` install Mihari's native media build dependencies through the repository-owned `.github/actions/setup-build-deps/action.yml` hook. Change the action, not the generated workflows, when build prerequisites change.

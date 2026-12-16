@@ -1,4 +1,3 @@
-# Owned by Mihari: the shared Rust CI template has no build prerequisite hook.
 name: CI
 
 on:
@@ -25,7 +24,6 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
       # Opt-in repo-owned build dependency hook (shared contract with pj-rust-gui).
       # Presence of `.github/actions/setup-build-deps/action.yml` opts in; when
@@ -59,7 +57,6 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
       - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
         uses: ./.github/actions/setup-build-deps
@@ -119,7 +116,6 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -142,7 +138,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
       - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
         uses: ./.github/actions/setup-build-deps
@@ -166,7 +161,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/build-prerequisites
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview

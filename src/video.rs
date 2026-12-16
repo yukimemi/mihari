@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io,
+    io::{self, Seek as _},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -10,12 +10,21 @@ use std::{
 use alhazen_core::{
     FfmpegConfig, Player, PlayerConfig, PlayerEvent, PlayerState, Source, VideoFrame,
     backend::{Backend, NativeBackend},
-    demux::{self, Demuxer, Metadata, Packet, StreamInfo, StreamKind},
+    demux::{self, ContainerFormat, Demuxer, Metadata, Packet, StreamInfo, StreamKind},
+    source::MediaSource,
 };
 use eframe::{
     egui::{self, TextureId},
     glow::{self, HasContext as _},
 };
+
+use crate::video_rotation::{Rotation, read_rotations};
+
+impl Rotation {
+    fn swaps_axes(self) -> bool {
+        matches!(self, Self::Clockwise | Self::CounterClockwise)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VideoStatus {
@@ -89,6 +98,7 @@ impl Default for Settings {
 struct Pixels {
     size: [u32; 2],
     display_size: [u32; 2],
+    rotation: Rotation,
     bgra: Arc<[u8]>,
 }
 
@@ -176,19 +186,31 @@ impl Exchange {
     }
 }
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+struct LoadDeadline {
+    until: Instant,
+    error: &'static str,
+}
+
+impl LoadDeadline {
+    fn new(error: &'static str) -> Self {
+        Self {
+            until: Instant::now() + Duration::from_secs(10),
+            error,
+        }
+    }
+}
 
 pub(crate) struct Playback {
     ctx: egui::Context,
     mailbox: Arc<Mailbox>,
     selected: bool,
-    startup_deadline: Option<Instant>,
+    load_deadline: Option<LoadDeadline>,
     status: VideoStatus,
     position: Duration,
     duration: Option<Duration>,
     warning: Option<String>,
     texture: Option<GlowTexture>,
-    visible_size: Option<[u32; 2]>,
+    visible: Option<([u32; 2], Rotation)>,
 }
 
 impl Playback {
@@ -210,13 +232,13 @@ impl Playback {
             ctx,
             mailbox,
             selected: false,
-            startup_deadline: None,
+            load_deadline: None,
             status: VideoStatus::Idle,
             position: Duration::ZERO,
             duration: None,
             warning: None,
             texture: None,
-            visible_size: None,
+            visible: None,
         })
     }
 
@@ -236,7 +258,9 @@ impl Playback {
 
     fn select(&mut self, selection: Selection, playing: bool, status: VideoStatus) {
         self.selected = matches!(&selection, Selection::Open(_));
-        self.startup_deadline = self.selected.then(|| Instant::now() + STARTUP_TIMEOUT);
+        self.load_deadline = self
+            .selected
+            .then(|| LoadDeadline::new("Video startup timed out"));
         let mut state = self.mailbox.state.lock().unwrap();
         state.select(selection, playing);
         self.mailbox.notify(&mut state);
@@ -244,7 +268,7 @@ impl Playback {
         self.position = Duration::ZERO;
         self.duration = None;
         self.warning = None;
-        self.visible_size = None;
+        self.visible = None;
     }
 
     /// Includes an open still probing or a demuxer whose underlying read has not returned.
@@ -285,6 +309,7 @@ impl Playback {
             state.seek(seek, play);
             state.output.position = self.position;
             self.mailbox.notify(&mut state);
+            self.load_deadline = Some(LoadDeadline::new("Video seek timed out"));
             self.status = VideoStatus::Loading;
         }
     }
@@ -313,11 +338,14 @@ impl Playback {
     pub(crate) fn poll(&mut self) {
         let mut state = self.mailbox.state.lock().unwrap();
         if let Some(status) = state.output.status.take() {
-            if status != VideoStatus::Loading {
-                self.startup_deadline = None;
+            if status == VideoStatus::Loading {
+                self.load_deadline
+                    .get_or_insert_with(|| LoadDeadline::new("Video buffering timed out"));
+            } else {
+                self.load_deadline = None;
             }
             if matches!(status, VideoStatus::Error(_)) {
-                self.visible_size = None;
+                self.visible = None;
             }
             self.status = status;
         }
@@ -327,13 +355,13 @@ impl Playback {
             self.warning = Some(warning);
         }
         drop(state);
-        if let Some(deadline) = self.startup_deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(deadline) = &self.load_deadline {
+            let remaining = deadline.until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.select(
                     Selection::Close,
                     false,
-                    VideoStatus::Error("Video startup timed out".into()),
+                    VideoStatus::Error(deadline.error.into()),
                 );
             } else {
                 self.ctx.request_repaint_after(remaining);
@@ -347,7 +375,7 @@ impl Playback {
             return;
         };
         match GlowTexture::upload(&mut self.texture, frame, &pixels) {
-            Ok(()) => self.visible_size = Some(pixels.display_size),
+            Ok(()) => self.visible = Some((pixels.display_size, pixels.rotation)),
             Err(error) => {
                 self.close();
                 self.status = VideoStatus::Error(error);
@@ -371,8 +399,9 @@ impl Playback {
         self.duration.map(|duration| duration.as_secs_f64())
     }
 
-    pub(crate) fn texture(&self) -> Option<(TextureId, [u32; 2])> {
-        Some((self.texture.as_ref()?.id, self.visible_size?))
+    pub(crate) fn texture(&self) -> Option<(TextureId, [u32; 2], Rotation)> {
+        let (size, rotation) = self.visible?;
+        Some((self.texture.as_ref()?.id, size, rotation))
     }
 }
 
@@ -546,6 +575,7 @@ struct Session {
     settings: Settings,
     duration: Option<Duration>,
     display_size: Option<[u32; 2]>,
+    rotation: Rotation,
     last_frame: Option<Arc<[u8]>>,
     seen_frame: bool,
     last_status: Option<(Generation, VideoStatus)>,
@@ -553,17 +583,18 @@ struct Session {
 
 impl Session {
     fn open(lease: FileLease, bounds: (u32, u32)) -> Result<Self, String> {
-        let demuxer = open_demuxer(&lease.path).map_err(|error| error.to_string())?;
+        let (demuxer, rotation) = open_video(&lease.path).map_err(|error| error.to_string())?;
         if !lease.is_current() {
             return Err("Video selection changed".into());
         }
-        Self::with_demuxer(lease, demuxer, bounds)
+        Self::with_demuxer(lease, demuxer, bounds, rotation)
     }
 
     fn with_demuxer(
         lease: FileLease,
         demuxer: Box<dyn Demuxer>,
         bounds: (u32, u32),
+        rotation: Rotation,
     ) -> Result<Self, String> {
         let player = Player::open_with_demuxer(
             Box::new(TrackedDemuxer::new(demuxer, lease)?),
@@ -572,7 +603,7 @@ impl Session {
                 #[cfg(all(windows, target_env = "msvc"))]
                 registry: (!crate::media_foundation::available())
                     .then(|| Arc::new(alhazen_core::backend::Registry::empty_with_native())),
-                max_output_size: Some(bounds),
+                max_output_size: Some(decode_bounds(bounds, rotation)),
                 ffmpeg: FfmpegConfig {
                     enabled: false,
                     ..Default::default()
@@ -584,6 +615,7 @@ impl Session {
         Ok(Self {
             duration: player.duration(),
             display_size: player.video_size().map(|(width, height)| [width, height]),
+            rotation,
             player,
             settings: Settings {
                 bounds,
@@ -607,7 +639,8 @@ impl Session {
         control: Control,
     ) -> (Output, Option<Duration>) {
         if self.settings.bounds != settings.bounds {
-            self.player.set_max_output_size(Some(settings.bounds));
+            self.player
+                .set_max_output_size(Some(decode_bounds(settings.bounds, self.rotation)));
         }
         if self.settings.volume != settings.volume {
             self.player.set_volume(settings.volume);
@@ -656,9 +689,14 @@ impl Session {
                 self.last_frame = Some(Arc::clone(&bgra));
                 self.seen_frame = true;
                 let size = [width, height];
+                let mut display_size = self.display_size.unwrap_or(size);
+                if self.rotation.swaps_axes() {
+                    display_size.swap(0, 1);
+                }
                 Some(Pixels {
                     size,
-                    display_size: self.display_size.unwrap_or(size),
+                    display_size,
+                    rotation: self.rotation,
                     bgra,
                 })
             }
@@ -714,11 +752,43 @@ impl Session {
     }
 }
 
-fn open_demuxer(path: &Path) -> alhazen_core::Result<Box<dyn Demuxer>> {
+fn decode_bounds((width, height): (u32, u32), rotation: Rotation) -> (u32, u32) {
+    if rotation.swaps_axes() {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+fn probe_video(path: &Path) -> alhazen_core::Result<(Box<dyn MediaSource>, ContainerFormat)> {
     let mut source = Source::File(path.to_owned()).open()?;
     let format = demux::probe(source.as_mut())?.ok_or(alhazen_core::Error::Unsupported(
         "unsupported video container",
     ))?;
+    Ok((source, format))
+}
+
+fn open_video(path: &Path) -> alhazen_core::Result<(Box<dyn Demuxer>, Rotation)> {
+    let (mut source, format) = probe_video(path)?;
+    let rotations = if matches!(format, ContainerFormat::Mp4) {
+        let rotations = read_rotations(source.as_mut()).unwrap_or_default();
+        source.rewind()?;
+        rotations
+    } else {
+        Vec::new()
+    };
+    let demuxer = NativeBackend.open_demuxer(format, source)?;
+    let rotation = demuxer
+        .streams()
+        .iter()
+        .find(|stream| stream.kind == StreamKind::Video)
+        .and_then(|stream| rotations.into_iter().find(|&(id, _)| id == stream.id))
+        .map_or(Rotation::None, |(_, rotation)| rotation);
+    Ok((demuxer, rotation))
+}
+
+fn open_demuxer(path: &Path) -> alhazen_core::Result<Box<dyn Demuxer>> {
+    let (source, format) = probe_video(path)?;
     NativeBackend.open_demuxer(format, source)
 }
 
@@ -1008,10 +1078,36 @@ mod tests {
         \x70\xfe\xfd\x6e\xf3\xff\xe4\x6f\xe3\xe7\x46\xff\xc8\xe3\xff\xfc\x4a\
         \x9e\xe3\x89\xe3\xff\xfc\x46\x80";
 
+    type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
     struct TestVideo {
         streams: [StreamInfo; 1],
-        block: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        read_gate: Option<Gate>,
+        seek_gate: Option<Gate>,
         first: bool,
+        tail: Option<Duration>,
+    }
+
+    impl Default for TestVideo {
+        fn default() -> Self {
+            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
+            stream.width = 32;
+            stream.height = 32;
+            Self {
+                streams: [stream],
+                read_gate: None,
+                seek_gate: None,
+                first: true,
+                tail: None,
+            }
+        }
+    }
+
+    fn block_at(gate: &mut Option<Gate>) {
+        if let Some((started, resume)) = gate.take() {
+            started.send(()).unwrap();
+            let _ = resume.recv();
+        }
     }
 
     impl Demuxer for TestVideo {
@@ -1020,13 +1116,15 @@ mod tests {
         }
 
         fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
-            if let Some((started, resume)) = self.block.take() {
-                started.send(()).unwrap();
-                let _ = resume.recv();
-            }
-            Ok(std::mem::take(&mut self.first).then(|| Packet {
+            block_at(&mut self.read_gate);
+            let pts = if std::mem::take(&mut self.first) {
+                Some(Duration::ZERO)
+            } else {
+                self.tail.take()
+            };
+            Ok(pts.map(|pts| Packet {
                 stream: 1,
-                pts: Duration::ZERO,
+                pts,
                 keyframe: true,
                 data: VP8_FRAME.to_vec(),
                 generation: 0,
@@ -1034,6 +1132,7 @@ mod tests {
         }
 
         fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
+            self.read_gate = self.seek_gate.take();
             self.first = true;
             Ok(target)
         }
@@ -1047,10 +1146,7 @@ mod tests {
         let old = Path::new("stalled.webm");
         let new = Path::new("next.webm");
         let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
-            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
-            stream.width = 32;
-            stream.height = 32;
-            let block = if &*lease.path == old {
+            let read_gate = if &*lease.path == old {
                 gate.lock().unwrap().take()
             } else {
                 None
@@ -1058,11 +1154,11 @@ mod tests {
             Session::with_demuxer(
                 lease,
                 Box::new(TestVideo {
-                    streams: [stream],
-                    block,
-                    first: true,
+                    read_gate,
+                    ..Default::default()
                 }),
                 bounds,
+                Rotation::None,
             )
         })?;
         playback.open(old, false);
@@ -1102,18 +1198,7 @@ mod tests {
                 let _ = receiver.recv();
                 return Err("stale probe error".into());
             }
-            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
-            stream.width = 32;
-            stream.height = 32;
-            Session::with_demuxer(
-                lease,
-                Box::new(TestVideo {
-                    streams: [stream],
-                    block: None,
-                    first: true,
-                }),
-                bounds,
-            )
+            Session::with_demuxer(lease, Box::<TestVideo>::default(), bounds, Rotation::None)
         })?;
         playback.open(old, false);
         blocked.recv_timeout(Duration::from_secs(4))?;
@@ -1216,7 +1301,7 @@ mod tests {
         })?;
         playback.open(path, true);
         blocked.recv_timeout(Duration::from_secs(4))?;
-        playback.startup_deadline = Some(Instant::now());
+        playback.load_deadline.as_mut().unwrap().until = Instant::now();
         playback.poll();
         let expired = VideoStatus::Error("Video startup timed out".into());
         assert_eq!(playback.status(), &expired);
@@ -1235,17 +1320,14 @@ mod tests {
         let gate = Mutex::new(Some((started, stop_waiting)));
         let path = Path::new("stalled-first-packet.webm");
         let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
-            let mut stream = StreamInfo::new(1, StreamKind::Video, Codec::Vp8);
-            stream.width = 32;
-            stream.height = 32;
             Session::with_demuxer(
                 lease,
                 Box::new(TestVideo {
-                    streams: [stream],
-                    block: gate.lock().unwrap().take(),
-                    first: true,
+                    read_gate: gate.lock().unwrap().take(),
+                    ..Default::default()
                 }),
                 bounds,
+                Rotation::None,
             )
         })?;
         playback.open(path, true);
@@ -1254,7 +1336,7 @@ mod tests {
             playback.mailbox.state.lock().unwrap().output.status == Some(VideoStatus::Loading)
         });
 
-        playback.startup_deadline = Some(Instant::now());
+        playback.load_deadline.as_mut().unwrap().until = Instant::now();
         playback.poll();
         let expired = VideoStatus::Error("Video startup timed out".into());
         assert_eq!(playback.status(), &expired);
@@ -1264,6 +1346,65 @@ mod tests {
         wait_for(|| !playback.holds_file(path));
         playback.poll();
         assert_eq!(playback.status(), &expired);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_seek_times_out_and_does_not_block_the_next_video() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let path = Path::new("stalled-seek.webm");
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            let video = if &*lease.path == path {
+                TestVideo {
+                    seek_gate: gate.lock().unwrap().take(),
+                    tail: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                }
+            } else {
+                TestVideo::default()
+            };
+            Session::with_demuxer(lease, Box::new(video), bounds, Rotation::None)
+        })?;
+        playback.open(path, true);
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Playing
+                && playback
+                    .mailbox
+                    .state
+                    .lock()
+                    .unwrap()
+                    .output
+                    .frame
+                    .is_some()
+        });
+
+        playback.seek_relative(30.0);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        playback.load_deadline.as_mut().unwrap().until = Instant::now();
+        playback.poll();
+        assert_eq!(
+            playback.status(),
+            &VideoStatus::Error("Video seek timed out".into())
+        );
+
+        playback.open(Path::new("next.webm"), false);
+        wait_for(|| {
+            playback.poll();
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .frame
+                .is_some()
+        });
+        assert!(playback.holds_file(path));
+        resume.send(())?;
+        wait_for(|| !playback.holds_file(path));
         Ok(())
     }
 
@@ -1338,6 +1479,7 @@ mod tests {
             frame: Some(Pixels {
                 size: [1, 1],
                 display_size: [1, 1],
+                rotation: Rotation::None,
                 bgra: Arc::new([byte, 0, 0, 255]),
             }),
             ..Default::default()

@@ -63,6 +63,16 @@ enum SlideContent {
     Ended,
 }
 
+impl SlideContent {
+    fn video(status: &VideoStatus, has_pending_frame: impl FnOnce() -> bool) -> Self {
+        match status {
+            VideoStatus::Ended if !has_pending_frame() => Self::Ended,
+            VideoStatus::Error(_) => Self::Timed,
+            _ => Self::Waiting,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SlideStep {
     Wait,
@@ -1159,11 +1169,7 @@ impl Viewer {
         }
         let pages = self.album.pages();
         let content = if self.video_id.is_some() {
-            match self.video.status() {
-                VideoStatus::Ended => SlideContent::Ended,
-                VideoStatus::Error(_) => SlideContent::Timed,
-                _ => SlideContent::Waiting,
-            }
+            SlideContent::video(self.video.status(), || self.video.has_pending_frame())
         } else if pages[visible.clone()]
             .iter()
             .all(|page| page.kind == PageKind::Video || self.loader.get(page.id).is_some())
@@ -1903,6 +1909,28 @@ mod tests {
             GalleryAction::from_event(&space),
             Some(GalleryAction::ToggleSelection)
         );
+    }
+
+    #[test]
+    fn slideshow_presents_a_short_clips_pending_frame_before_advance_or_replay() {
+        let mut slide = Slideshow {
+            deadline: None,
+            on_top: false,
+            held: false,
+        };
+        let now = Instant::now();
+        let delay = Duration::from_secs(3);
+        for (single, next) in [(false, SlideStep::Advance), (true, SlideStep::Replay)] {
+            let ended = &VideoStatus::Ended;
+            assert_eq!(
+                slide.step(now, delay, SlideContent::video(ended, || true), single),
+                SlideStep::Wait
+            );
+            assert_eq!(
+                slide.step(now, delay, SlideContent::video(ended, || false), single),
+                next
+            );
+        }
     }
 
     #[test]

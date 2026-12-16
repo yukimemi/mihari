@@ -3,9 +3,9 @@
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::io;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(2);
 const RESUME_TIMEOUT: Duration = Duration::from_millis(100);
 const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 const OPEN_TIMEOUT: Duration = Duration::from_millis(750);
-static OPEN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static OPEN_GATE: OpenGate = OpenGate::new();
 
 // Constants from ALSA's public pcm.h ABI.
 const PLAYBACK: c_int = 0;
@@ -250,40 +250,98 @@ fn check_stall(since: &mut Option<Instant>) -> io::Result<()> {
     }
 }
 
-struct OpenPermit(&'static AtomicBool);
+struct OpenGate {
+    busy: Mutex<bool>,
+    released: Condvar,
+}
 
-impl Drop for OpenPermit {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+impl OpenGate {
+    const fn new() -> Self {
+        Self {
+            busy: Mutex::new(false),
+            released: Condvar::new(),
+        }
+    }
+
+    fn acquire_until(
+        &'static self,
+        mut busy: MutexGuard<'_, bool>,
+        deadline: Instant,
+    ) -> Result<OpenPermit, String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(open_timed_out());
+            }
+            if !*busy {
+                *busy = true;
+                return Ok(OpenPermit(self));
+            }
+            (busy, _) = self.released.wait_timeout(busy, remaining).unwrap();
+        }
     }
 }
 
+struct OpenPermit(&'static OpenGate);
+
+impl OpenPermit {
+    fn open_until<T: Send + 'static>(
+        self,
+        deadline: Instant,
+        open: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        // NONBLOCK does not bound plugin setup. Keep the permit with the worker
+        // until a result is received or discarded, even if the caller times out.
+        // A rendezvous channel ensures a late result is dropped by the worker,
+        // not buffered where closing it could block the caller.
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("mihari-alsa-open".into())
+            .spawn(move || {
+                let result = if Instant::now() < deadline {
+                    open()
+                } else {
+                    Err(open_timed_out())
+                };
+                drop(sender.send((result, self)));
+            })
+            .map_err(|error| format!("starting ALSA PCM setup: {error}"))?;
+        drop(worker);
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(open_timed_out());
+        }
+        let (result, _permit) = receiver
+            .recv_timeout(remaining)
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => open_timed_out(),
+                RecvTimeoutError::Disconnected => "ALSA PCM setup worker stopped".to_owned(),
+            })?;
+        result
+    }
+}
+
+impl Drop for OpenPermit {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() = false;
+        // A waiter whose own deadline has passed cannot take the permit.
+        self.0.released.notify_all();
+    }
+}
+
+fn open_timed_out() -> String {
+    "ALSA PCM setup timed out".to_owned()
+}
+
 fn open_pcm<T: Send + 'static>(
-    in_progress: &'static AtomicBool,
+    gate: &'static OpenGate,
     timeout: Duration,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    in_progress
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .map_err(|_| "ALSA PCM setup is already in progress".to_owned())?;
-    let permit = OpenPermit(in_progress);
-    // NONBLOCK does not bound plugin setup. Keep the permit with the worker
-    // until a result is received or discarded, even if the caller times out.
-    // A rendezvous channel ensures a late result is dropped by the worker,
-    // not buffered where closing it could block the caller.
-    let (sender, receiver) = mpsc::sync_channel(0);
-    let worker = thread::Builder::new()
-        .name("mihari-alsa-open".into())
-        .spawn(move || drop(sender.send((open(), permit))))
-        .map_err(|error| format!("starting ALSA PCM setup: {error}"))?;
-    drop(worker);
-    let (result, _permit) = receiver
-        .recv_timeout(timeout)
-        .map_err(|error| match error {
-            RecvTimeoutError::Timeout => "ALSA PCM setup timed out".to_owned(),
-            RecvTimeoutError::Disconnected => "ALSA PCM setup worker stopped".to_owned(),
-        })?;
-    result
+    let deadline = Instant::now() + timeout;
+    gate.acquire_until(gate.busy.lock().unwrap(), deadline)?
+        .open_until(deadline, open)
 }
 
 pub(crate) struct LinuxAudio {
@@ -294,7 +352,7 @@ pub(crate) struct LinuxAudio {
 
 impl LinuxAudio {
     pub(crate) fn open() -> Result<Self, String> {
-        let (pcm, period) = open_pcm(&OPEN_IN_PROGRESS, OPEN_TIMEOUT, || Pcm::open(c"default"))?;
+        let (pcm, period) = open_pcm(&OPEN_GATE, OPEN_TIMEOUT, || Pcm::open(c"default"))?;
         Ok(Self {
             pcm,
             period,
@@ -346,52 +404,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stalled_pcm_setup_times_out_and_holds_its_permit_until_cleanup() {
-        static ATTEMPT: AtomicBool = AtomicBool::new(false);
+    fn stalled_pcm_setup_times_out_then_hands_off_after_worker_cleanup() {
+        static GATE: OpenGate = OpenGate::new();
         let wait = Duration::from_secs(2);
         let (started, starting) = mpsc::channel();
         let (release, stall) = mpsc::channel();
-        let (closed, closing) = mpsc::channel();
+        let (closing, close_started) = mpsc::channel();
+        let (finish_cleanup, cleanup) = mpsc::channel();
 
-        struct ReportClose(mpsc::Sender<thread::ThreadId>);
+        struct ReportDrop {
+            dropped: mpsc::Sender<thread::ThreadId>,
+            cleanup: Option<mpsc::Receiver<()>>,
+        }
 
-        impl Drop for ReportClose {
+        impl Drop for ReportDrop {
             fn drop(&mut self) {
-                let _ = self.0.send(thread::current().id());
+                let _ = self.dropped.send(thread::current().id());
+                if let Some(cleanup) = &self.cleanup {
+                    let _ = cleanup.recv();
+                }
             }
         }
 
-        let first = open_pcm(&ATTEMPT, Duration::from_millis(20), move || {
-            started.send(thread::current().id()).unwrap();
-            stall.recv().unwrap();
-            Ok(ReportClose(closed))
+        let (first, first_result) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            first
+                .send(open_pcm(&GATE, Duration::from_millis(250), move || {
+                    started.send(thread::current().id()).unwrap();
+                    stall.recv().unwrap();
+                    Ok(ReportDrop {
+                        dropped: closing,
+                        cleanup: Some(cleanup),
+                    })
+                }))
+                .unwrap();
         });
-        assert_eq!(first.err().as_deref(), Some("ALSA PCM setup timed out"));
         let opener = starting.recv_timeout(wait).unwrap();
+        assert_eq!(
+            first_result.recv_timeout(wait).unwrap().err().as_deref(),
+            Some("ALSA PCM setup timed out")
+        );
+        caller.join().unwrap();
 
-        let (second, competing) = mpsc::channel();
+        let (dropped, discarded_opening) = mpsc::channel();
+        let (second, second_result) = mpsc::channel();
         let competitor = thread::spawn(move || {
+            let report = ReportDrop {
+                dropped,
+                cleanup: None,
+            };
             second
-                .send(open_pcm(&ATTEMPT, wait * 2, || Ok(())))
+                .send(open_pcm(&GATE, Duration::from_millis(20), move || {
+                    drop(report);
+                    Ok(())
+                }))
                 .unwrap();
         });
         assert_eq!(
-            competing.recv_timeout(wait).unwrap().err().as_deref(),
-            Some("ALSA PCM setup is already in progress")
+            second_result.recv_timeout(wait).unwrap().err().as_deref(),
+            Some("ALSA PCM setup timed out")
+        );
+        assert_eq!(
+            discarded_opening.recv_timeout(wait).unwrap(),
+            competitor.thread().id(),
+            "the second opening must be discarded without moving to a worker"
         );
         competitor.join().unwrap();
 
         release.send(()).unwrap();
-        assert_eq!(closing.recv_timeout(wait).unwrap(), opener);
+        assert_eq!(close_started.recv_timeout(wait).unwrap(), opener);
+
+        // Hold the gate lock while asking the stale worker to finish, so its
+        // permit cannot be released before the next attempt observes it busy.
+        let busy = GATE.busy.lock().unwrap();
+        assert!(*busy);
+        finish_cleanup.send(()).unwrap();
         let deadline = Instant::now() + wait;
-        while ATTEMPT.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "PCM setup permit was not released"
-            );
-            thread::sleep(RETRY_DELAY);
-        }
-        assert_eq!(open_pcm(&ATTEMPT, wait, || Ok(42)), Ok(42));
+        let permit = GATE.acquire_until(busy, deadline).unwrap();
+        assert_eq!(permit.open_until(deadline, || Ok(42)), Ok(42));
     }
 
     #[test]

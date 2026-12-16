@@ -99,10 +99,22 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Picture {
+    size: [u32; 2],
+    rotation: Rotation,
+    first_pts: Option<Duration>,
+}
+
+impl Picture {
+    fn covers_lead_in(self, target: Duration) -> bool {
+        self.first_pts.is_some_and(|pts| target < pts)
+    }
+}
+
 struct Pixels {
     size: [u32; 2],
-    display_size: [u32; 2],
-    rotation: Rotation,
+    picture: Picture,
     bgra: Arc<[u8]>,
 }
 
@@ -164,12 +176,14 @@ impl Exchange {
         self.read_deadline = None;
     }
 
-    fn seek(&mut self, seek: Seek, play: bool) {
+    fn seek(&mut self, seek: Seek, play: bool, keep_preview: bool) {
         self.generation.seek += 1;
         self.control.seek = Some(self.control.seek.map_or(seek, |old| old.followed_by(seek)));
         self.control.playing = Some(play);
         self.output.status = None;
-        self.output.frame = None;
+        if !keep_preview {
+            self.output.frame = None;
+        }
     }
 
     /// Returns whether consumers need a repaint, not just whether the clock has advanced.
@@ -221,7 +235,7 @@ pub(crate) struct Playback {
     duration: Option<Duration>,
     warning: Option<String>,
     texture: Option<GlowTexture>,
-    visible: Option<([u32; 2], Rotation)>,
+    visible: Option<Picture>,
 }
 
 impl Playback {
@@ -314,16 +328,37 @@ impl Playback {
         }
     }
 
-    fn seek(&mut self, seek: Seek, play: bool) {
+    fn seek(&mut self, mut seek: Seek, play: bool) {
         if self.selected && !matches!(self.status, VideoStatus::Error(_)) {
             let mut state = self.mailbox.state.lock().unwrap();
             self.position = seek.target(state.output.position, self.duration);
-            state.seek(seek, play);
+            let mut keep_pending = false;
+            if !play {
+                // During the audio lead-in, the paused clock cannot make a new picture due.
+                // An existing first picture is still a valid preview, but only before its PTS.
+                // If keeping it, issue the exact target used for this decision, even if the
+                // worker's clock has advanced since the last published position.
+                let absolute = Seek::To(self.position.as_secs_f64());
+                let target = absolute.target(Duration::ZERO, self.duration);
+                let keep_visible = self
+                    .visible
+                    .is_some_and(|picture| picture.covers_lead_in(target));
+                keep_pending = state
+                    .output
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.picture.covers_lead_in(target));
+                if keep_visible || keep_pending {
+                    seek = absolute;
+                    self.position = target;
+                }
+                if !keep_visible {
+                    self.visible = None;
+                }
+            }
+            state.seek(seek, play, keep_pending);
             state.output.position = self.position;
             self.mailbox.notify(&mut state);
-            if !play {
-                self.visible = None;
-            }
             self.load_deadline = Some(LoadDeadline::new("Video seek timed out"));
             self.status = VideoStatus::Loading;
         }
@@ -389,13 +424,22 @@ impl Playback {
         }
     }
 
+    pub(crate) fn has_pending_frame(&self) -> bool {
+        self.mailbox.state.lock().unwrap().output.frame.is_some()
+    }
+
     /// Only call from the root UI pass, where eframe's Glow context is current.
     pub(crate) fn present(&mut self, frame: &mut eframe::Frame) {
         let Some(pixels) = self.mailbox.state.lock().unwrap().output.frame.take() else {
             return;
         };
         match GlowTexture::upload(&mut self.texture, frame, &pixels) {
-            Ok(()) => self.visible = Some((pixels.display_size, pixels.rotation)),
+            Ok(()) => {
+                self.visible = Some(pixels.picture);
+                if self.status == VideoStatus::Ended {
+                    self.ctx.request_repaint();
+                }
+            }
             Err(error) => {
                 self.close();
                 self.status = VideoStatus::Error(error);
@@ -420,8 +464,8 @@ impl Playback {
     }
 
     pub(crate) fn texture(&self) -> Option<(TextureId, [u32; 2], Rotation)> {
-        let (size, rotation) = self.visible?;
-        Some((self.texture.as_ref()?.id, size, rotation))
+        let picture = self.visible?;
+        Some((self.texture.as_ref()?.id, picture.size, picture.rotation))
     }
 }
 
@@ -756,12 +800,19 @@ impl Session {
                 width,
                 height,
                 bgra,
-                ..
+                pts,
             }) if self
                 .last_frame
                 .as_ref()
                 .is_none_or(|last| !Arc::ptr_eq(last, &bgra)) =>
             {
+                // The first sampled picture is not necessarily the earliest decoded picture:
+                // the backend may discard late pictures when the clock has already passed them.
+                let first_pts = (generation.seek == 0
+                    && self.last_frame.is_none()
+                    && !pts.is_zero()
+                    && self.player.stats().frames_dropped == 0)
+                    .then_some(pts);
                 self.last_frame = Some(Arc::clone(&bgra));
                 let size = [width, height];
                 let mut display_size = self.display_size.unwrap_or(size);
@@ -770,8 +821,11 @@ impl Session {
                 }
                 Some(Pixels {
                     size,
-                    display_size,
-                    rotation: self.rotation,
+                    picture: Picture {
+                        size: display_size,
+                        rotation: self.rotation,
+                        first_pts,
+                    },
                     bgra,
                 })
             }
@@ -1232,6 +1286,7 @@ mod tests {
         seek_gate: Option<Gate>,
         block_after_first: bool,
         first: bool,
+        first_pts: Duration,
         tail: Option<Duration>,
     }
 
@@ -1246,6 +1301,7 @@ mod tests {
                 seek_gate: None,
                 block_after_first: false,
                 first: true,
+                first_pts: Duration::ZERO,
                 tail: None,
             }
         }
@@ -1268,7 +1324,7 @@ mod tests {
                 block_at(&mut self.read_gate);
             }
             let pts = if std::mem::take(&mut self.first) {
-                Some(Duration::ZERO)
+                Some(self.first_pts)
             } else {
                 self.tail.take()
             };
@@ -1703,6 +1759,59 @@ mod tests {
     }
 
     #[test]
+    fn paused_seek_into_lead_in_keeps_the_first_picture() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            test_session(
+                lease,
+                TestVideo {
+                    seek_gate: gate.lock().unwrap().take(),
+                    first_pts: Duration::from_millis(10_240),
+                    tail: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                },
+                bounds,
+            )
+        })?;
+        playback.open(Path::new("lead-in.webm"), false);
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Paused && playback.has_pending_frame()
+        });
+
+        playback.seek(Seek::To(5.0), false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Paused
+        });
+        assert_eq!(playback.position, Duration::from_secs(5));
+
+        // No new frame can arrive until the demuxer is released. The preview must still
+        // contain the decoded red pixels, rather than only reporting a paused status.
+        let preview = playback.mailbox.state.lock().unwrap().output.frame.take();
+        let preview = preview.expect("paused lead-in lost the first picture");
+        let [blue, green, red, alpha] = <[u8; 4]>::try_from(&preview.bgra[..4])?;
+        assert!(red > 220 && blue < 32 && green < 32 && alpha == 255);
+
+        // Simulate the UI taking and uploading the picture; the next seek must preserve
+        // the already visible preview, but a seek to its timestamp must clear it.
+        playback.visible = Some(preview.picture);
+        playback.seek_relative(-1.0, false);
+        assert!(playback.visible.is_some());
+        playback.seek(Seek::To(10.24), false);
+        assert!(playback.visible.is_none());
+
+        playback.visible = Some(preview.picture);
+        playback.open(Path::new("next.webm"), false);
+        assert!(playback.visible.is_none());
+        resume.send(())?;
+        Ok(())
+    }
+
+    #[test]
     fn video_prefeed_replays_every_lead_in_packet_in_order() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("long-lead-in.webm");
@@ -1772,14 +1881,17 @@ mod tests {
         let first = exchange.generation;
         exchange.select(Selection::Open("second.webm".into()), true);
         let before_seek = exchange.generation;
-        exchange.seek(Seek::To(2.0), false);
+        exchange.seek(Seek::To(2.0), false, false);
         let current = exchange.generation;
         let sample = |byte| Output {
             status: Some(VideoStatus::Ended),
             frame: Some(Pixels {
                 size: [1, 1],
-                display_size: [1, 1],
-                rotation: Rotation::None,
+                picture: Picture {
+                    size: [1, 1],
+                    rotation: Rotation::None,
+                    first_pts: None,
+                },
                 bgra: Arc::new([byte, 0, 0, 255]),
             }),
             ..Default::default()
@@ -1790,6 +1902,38 @@ mod tests {
         assert!(exchange.output.frame.is_none());
         assert!(exchange.publish(current, sample(30)));
         assert_eq!(exchange.output.frame.unwrap().bgra[0], 30);
+    }
+
+    #[test]
+    fn polling_eof_leaves_the_final_picture_for_presentation() -> anyhow::Result<()> {
+        let mut playback = Playback::new(egui::Context::default())?;
+        let mut state = playback.mailbox.state.lock().unwrap();
+        let generation = state.generation;
+        state.publish(
+            generation,
+            Output {
+                status: Some(VideoStatus::Ended),
+                frame: Some(Pixels {
+                    size: [1, 1],
+                    picture: Picture {
+                        size: [1, 1],
+                        rotation: Rotation::None,
+                        first_pts: None,
+                    },
+                    bgra: Arc::new([0, 0, 255, 255]),
+                }),
+                ..Default::default()
+            },
+        );
+        drop(state);
+
+        playback.poll();
+        assert_eq!(playback.status(), &VideoStatus::Ended);
+        assert!(playback.has_pending_frame());
+        let frame = playback.mailbox.state.lock().unwrap().output.frame.take();
+        assert_eq!(&*frame.unwrap().bgra, &[0, 0, 255, 255]);
+        assert!(!playback.has_pending_frame());
+        Ok(())
     }
 
     #[test]

@@ -42,7 +42,7 @@ alhazen-core = { version = "=0.7.3", default-features = false, features = ["audi
 
 [target.'cfg(windows)'.dependencies]
 alhazen-core = { version = "=0.7.3", default-features = false, features = ["audio-output"] }
-eframe = { version = "0.38.0", default-features = false, features = ["system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["system_fonts"] }
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console"] }
 
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]

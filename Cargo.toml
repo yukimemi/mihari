@@ -14,7 +14,7 @@ anyhow = "1.0.105"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "6"
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 kaishin = "0.7.5"
@@ -34,7 +34,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 tokio = { version = "1.54.2", features = ["process", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["system_fonts"] }
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console"] }
 
 [target.'cfg(windows)'.build-dependencies]

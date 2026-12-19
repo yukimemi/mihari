@@ -174,7 +174,13 @@ impl Pcm {
         Ok(())
     }
 
-    fn play(&mut self, output: &NullOutput, period: usize, stop: &AtomicBool) -> io::Result<()> {
+    fn play(
+        &mut self,
+        output: &NullOutput,
+        period: usize,
+        progress: &AudioProgress,
+    ) -> io::Result<()> {
+        let stop = &progress.stop;
         let mut samples = Vec::new();
         let mut written = 0;
         let mut next_unclocked = Instant::now();
@@ -209,6 +215,7 @@ impl Pcm {
             let frames = self.write(&samples[written..]);
             if frames > 0 {
                 written += frames as usize * usize::from(CHANNELS);
+                *progress.last_write.lock().unwrap() = Instant::now();
                 stalled_since = None;
             } else {
                 self.recover(frames as c_int, stop)?;
@@ -289,7 +296,7 @@ impl OpenPermit {
         self,
         deadline: Instant,
         open: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+    ) -> Result<(T, Self), String> {
         // NONBLOCK does not bound plugin setup. Keep the permit with the worker
         // until a result is received or discarded, even if the caller times out.
         // A rendezvous channel ensures a late result is dropped by the worker,
@@ -312,13 +319,13 @@ impl OpenPermit {
         if remaining.is_zero() {
             return Err(open_timed_out());
         }
-        let (result, _permit) = receiver
+        let (result, permit) = receiver
             .recv_timeout(remaining)
             .map_err(|error| match error {
                 RecvTimeoutError::Timeout => open_timed_out(),
                 RecvTimeoutError::Disconnected => "ALSA PCM setup worker stopped".to_owned(),
             })?;
-        result
+        result.map(|opened| (opened, permit))
     }
 }
 
@@ -338,7 +345,7 @@ fn open_pcm<T: Send + 'static>(
     gate: &'static OpenGate,
     timeout: Duration,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
+) -> Result<(T, OpenPermit), String> {
     let deadline = Instant::now() + timeout;
     gate.acquire_until(gate.busy.lock().unwrap(), deadline)?
         .open_until(deadline, open)
@@ -348,15 +355,17 @@ pub(crate) struct LinuxAudio {
     pcm: Pcm,
     period: usize,
     output: Arc<NullOutput>,
+    permit: OpenPermit,
 }
 
 impl LinuxAudio {
     pub(crate) fn open() -> Result<Self, String> {
-        let (pcm, period) = open_pcm(&OPEN_GATE, OPEN_TIMEOUT, || Pcm::open(c"default"))?;
+        let ((pcm, period), permit) = open_pcm(&OPEN_GATE, OPEN_TIMEOUT, || Pcm::open(c"default"))?;
         Ok(Self {
             pcm,
             period,
             output: NullOutput::new(RATE, CHANNELS),
+            permit,
         })
     }
 
@@ -367,35 +376,71 @@ impl LinuxAudio {
     /// Start after the player has attached its renderer to the output.
     pub(crate) fn start(self) -> io::Result<RunningAudio> {
         let Self {
-            mut pcm,
+            pcm,
             period,
             output,
+            permit,
         } = self;
-        let on_spawn_failure = output.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
-        let worker = thread::Builder::new()
-            .name("mihari-alsa".into())
-            .spawn(move || {
-                if let Err(error) = pcm.play(&output, period, &stopping) {
-                    output.simulate_device_loss();
-                    eprintln!("Mihari audio output stopped: {error}");
-                }
-            })
-            .inspect_err(|_| on_spawn_failure.simulate_device_loss())?;
-        drop(worker); // Detach so closing a video never waits on ALSA.
-        Ok(RunningAudio { stop })
+        RunningAudio::start(output, permit, move |output, progress| {
+            let mut pcm = pcm;
+            pcm.play(output, period, progress)
+        })
     }
 }
 
+struct AudioProgress {
+    stop: AtomicBool,
+    last_write: Mutex<Instant>,
+}
+
 pub(crate) struct RunningAudio {
-    stop: Arc<AtomicBool>,
+    progress: Arc<AudioProgress>,
+    output: Arc<NullOutput>,
+}
+
+impl RunningAudio {
+    fn start(
+        output: Arc<NullOutput>,
+        permit: OpenPermit,
+        play: impl FnOnce(&NullOutput, &AudioProgress) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let progress = Arc::new(AudioProgress {
+            stop: AtomicBool::new(false),
+            last_write: Mutex::new(Instant::now()),
+        });
+        let worker_progress = Arc::clone(&progress);
+        let worker_output = Arc::clone(&output);
+        thread::Builder::new()
+            .name("mihari-alsa".into())
+            .spawn(move || {
+                // Release only after the PCM, including its native close, has finished.
+                let _permit = permit;
+                if let Err(error) = play(&worker_output, &worker_progress)
+                    && !worker_progress.stop.swap(true, Ordering::Relaxed)
+                {
+                    worker_output.simulate_device_loss();
+                    eprintln!("Mihari audio output stopped: {error}");
+                }
+            })
+            .inspect_err(|_| output.simulate_device_loss())?;
+        Ok(Self { progress, output })
+    }
+
+    pub(crate) fn check_progress(&self) {
+        if !self.progress.stop.load(Ordering::Relaxed)
+            && self.progress.last_write.lock().unwrap().elapsed() >= STALL_TIMEOUT
+            && !self.progress.stop.swap(true, Ordering::Relaxed)
+        {
+            // The playback worker never enters ALSA. It can release the audio clock
+            // even if the device worker is stuck inside a native plugin call.
+            self.output.simulate_device_loss();
+        }
+    }
 }
 
 impl Drop for RunningAudio {
     fn drop(&mut self) {
-        // The worker owns the PCM and does the close off the GUI thread.
-        self.stop.store(true, Ordering::Relaxed);
+        self.progress.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -481,7 +526,42 @@ mod tests {
         finish_cleanup.send(()).unwrap();
         let deadline = Instant::now() + wait;
         let permit = GATE.acquire_until(busy, deadline).unwrap();
-        assert_eq!(permit.open_until(deadline, || Ok(42)), Ok(42));
+        assert_eq!(permit.open_until(deadline, || Ok(42)).unwrap().0, 42);
+    }
+
+    #[test]
+    fn stalled_pcm_write_is_abandoned_without_releasing_the_device() {
+        static GATE: OpenGate = OpenGate::new();
+        let wait = Duration::from_secs(2);
+        let (started, in_write) = mpsc::channel();
+        let (release, unblock_write) = mpsc::channel();
+        let (exited, write_returned) = mpsc::channel();
+        let ((), permit) = open_pcm(&GATE, wait, || Ok(())).unwrap();
+        let audio = RunningAudio::start(
+            NullOutput::new(RATE, CHANNELS),
+            permit,
+            move |_, progress| {
+                started.send(()).unwrap();
+                unblock_write.recv().unwrap();
+                exited.send(progress.stop.load(Ordering::Relaxed)).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        in_write.recv_timeout(wait).unwrap();
+        *audio.progress.last_write.lock().unwrap() = Instant::now() - STALL_TIMEOUT;
+        audio.check_progress();
+        assert!(audio.progress.stop.load(Ordering::Relaxed));
+        drop(audio);
+        assert_eq!(
+            open_pcm(&GATE, Duration::from_millis(20), || Ok(())).err(),
+            Some(open_timed_out())
+        );
+
+        release.send(()).unwrap();
+        assert!(write_returned.recv_timeout(wait).unwrap());
+        assert!(open_pcm(&GATE, wait, || Ok(())).is_ok());
     }
 
     #[test]

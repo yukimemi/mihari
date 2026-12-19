@@ -710,7 +710,7 @@ impl Drop for FileLease {
 
 struct Session {
     #[cfg(target_os = "linux")]
-    _audio: Option<RunningAudio>,
+    audio: Option<RunningAudio>,
     #[cfg(target_os = "linux")]
     audio_warning: Option<String>,
     player: Player,
@@ -783,7 +783,7 @@ impl Session {
             });
         Ok(Self {
             #[cfg(target_os = "linux")]
-            _audio: audio,
+            audio,
             #[cfg(target_os = "linux")]
             audio_warning,
             duration: player.duration(),
@@ -810,6 +810,10 @@ impl Session {
         settings: Settings,
         control: Control,
     ) -> (Output, Option<Duration>) {
+        #[cfg(target_os = "linux")]
+        if let Some(audio) = &self.audio {
+            audio.check_progress();
+        }
         if self.settings.bounds != settings.bounds {
             self.player
                 .set_max_output_size(Some(decode_bounds(settings.bounds, self.rotation)));

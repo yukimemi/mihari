@@ -586,16 +586,24 @@ fn svg_link_hotspot(node: Element<'_, '_>) -> bool {
                 return empty_text(rect).is_ok();
             }
             rect.has_tag_name((SVG, "rect"))
-                && rect
-                    .attribute("fill-opacity")
-                    .and_then(|value| value.trim_ascii().parse::<f64>().ok())
-                    == Some(0.0)
+                && rect.attribute("fill-opacity").is_some_and(svg_decimal_zero)
                 && rect.attributes().all(|attr| {
                     attr.namespace().is_none()
                         && matches!(attr.name(), "x" | "y" | "width" | "height" | "fill-opacity")
                 })
                 && rect.children().all(|child| empty_text(child).is_ok())
         })
+}
+
+fn svg_decimal_zero(value: &str) -> bool {
+    let value = value.trim_ascii();
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let zeros = |digits: &str| digits.bytes().all(|digit| digit == b'0');
+    // A decimal point must be followed by digits in a CSS number.
+    match value.split_once('.') {
+        Some((whole, fraction)) => zeros(whole) && !fraction.is_empty() && zeros(fraction),
+        None => !value.is_empty() && zeros(value),
+    }
 }
 
 fn svg_shows_whole_image(svg: Element<'_, '_>, picture: Element<'_, '_>) -> bool {
@@ -976,6 +984,10 @@ mod tests {
             ("<image href='missing.ppm'/>", "missing archive resource"),
             (
                 "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0.5'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0.'/></a>",
                 "unsupported markup: a",
             ),
             (

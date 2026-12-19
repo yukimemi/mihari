@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use zip::ZipArchive;
+use zip::{ZipArchive, read::ZipReadOptions};
+
+use crate::epub::{ArchiveReader, IndexedArchive};
 
 pub(crate) const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jxl", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "pbm", "pgm", "ppm",
@@ -15,6 +17,8 @@ pub(crate) const EXTENSIONS: &[&str] = &[
 // Local video containers supported by alhazen-core's native demuxers.
 pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts"];
 pub(crate) const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz"];
+pub(crate) const EPUB_EXTENSION: &str = "epub";
+pub(crate) const EPUB_READ_ONLY: &str = "EPUB books are read-only";
 const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +62,8 @@ pub(crate) enum PageSource {
 pub(crate) struct Archive {
     path: PathBuf,
     stamp: crate::thumb_disk::MetadataIdentity,
-    zip: Mutex<ZipArchive<BufReader<File>>>,
+    zip: Mutex<IndexedArchive<BufReader<File>>>,
+    epub_entries: Option<Vec<usize>>,
 }
 
 impl Archive {
@@ -76,9 +81,11 @@ impl Archive {
             .zip
             .lock()
             .map_err(|_| io::Error::other("ZIP reader stopped"))?;
-        let entry = zip.by_index(index)?;
+        let epub = self.epub_entries.is_some();
+        let options = ZipReadOptions::new().enforce_header_consistency(epub);
+        let entry = zip.by_index_with_options(index, options)?;
         let too_large = || io::Error::new(ErrorKind::InvalidData, "ZIP image exceeds 128 MiB");
-        if entry.size() > MAX_ENTRY_BYTES {
+        if entry.size() > MAX_ENTRY_BYTES || epub && entry.compressed_size() > MAX_ENTRY_BYTES {
             return Err(too_large());
         }
         let mut bytes = Vec::new();
@@ -131,13 +138,20 @@ impl Album {
         if kind.is_dir() {
             return Self::scan([Ok(path)], recurse, None);
         }
-        if kind.is_file() && has_extension(&path, ARCHIVE_EXTENSIONS) {
-            return Self::open_archive(path);
+        if kind.is_file() {
+            if has_extension(&path, &[EPUB_EXTENSION]) {
+                return Self::open_archive(path, true).map_err(|error| {
+                    io::Error::new(error.kind(), format!("Opening EPUB: {error}"))
+                });
+            }
+            if has_extension(&path, ARCHIVE_EXTENSIONS) {
+                return Self::open_archive(path, false);
+            }
         }
         if !kind.is_file() || PageKind::from_path(&path, true).is_none() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "expected a folder, supported image or video, or ZIP/CBZ archive",
+                "expected a folder, supported image or video, ZIP/CBZ archive, or image EPUB",
             ));
         }
         let folder = path.parent().unwrap().to_path_buf();
@@ -151,11 +165,42 @@ impl Album {
         Ok(album)
     }
 
-    fn open_archive(path: PathBuf) -> io::Result<Self> {
+    fn open_archive(path: PathBuf, epub: bool) -> io::Result<Self> {
         let file = File::open(&path)?;
-        let metadata = file.metadata()?;
-        let stamp = crate::thumb_disk::metadata_identity(&metadata)?;
-        let zip = ZipArchive::new(BufReader::new(file))?;
+        let stamp = crate::thumb_disk::metadata_identity(&file.metadata()?)?;
+        let reader = BufReader::new(file);
+        let (zip, pages, epub_entries) = if epub {
+            let (zip, entries) = crate::epub::open(reader)?;
+            let pages = entries
+                .iter()
+                .enumerate()
+                .map(|(id, &index)| {
+                    Ok(Page {
+                        id,
+                        path: PathBuf::from(zip.by_index_data(index)?.name()?.as_ref()),
+                        kind: PageKind::Image,
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+            (zip, pages, Some(entries))
+        } else {
+            let zip = ZipArchive::new(ArchiveReader::unbounded(reader))?;
+            let pages = Self::comic_pages(&zip)?;
+            (zip, pages, None)
+        };
+        Ok(Self {
+            pages,
+            archive: Some(Arc::new(Archive {
+                path,
+                stamp,
+                zip: Mutex::new(zip),
+                epub_entries,
+            })),
+            ..Self::default()
+        })
+    }
+
+    fn comic_pages(zip: &IndexedArchive<BufReader<File>>) -> io::Result<Vec<Page>> {
         let mut pages = Vec::new();
         for index in 0..zip.len() {
             let entry = zip.by_index_data(index)?;
@@ -190,15 +235,7 @@ impl Album {
             natord::compare_ignore_case(&a.path.to_string_lossy(), &b.path.to_string_lossy())
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(Self {
-            pages,
-            archive: Some(Arc::new(Archive {
-                path,
-                stamp,
-                zip: Mutex::new(zip),
-            })),
-            ..Self::default()
-        })
+        Ok(pages)
     }
 
     pub(crate) fn adjacent_archive(
@@ -208,6 +245,9 @@ impl Album {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
+        if archive.epub_entries.is_some() {
+            return Ok(None);
+        }
         let target = match direction {
             ArchiveDirection::Previous => Ordering::Less,
             ArchiveDirection::Next => Ordering::Greater,
@@ -241,11 +281,20 @@ impl Album {
         self.archive.is_some()
     }
 
+    pub(crate) fn is_epub(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.epub_entries.is_some())
+    }
+
     pub(crate) fn source(&self, page: &Page) -> PageSource {
         match &self.archive {
             Some(archive) => PageSource::Archive {
                 archive: Arc::clone(archive),
-                index: page.id,
+                index: archive
+                    .epub_entries
+                    .as_ref()
+                    .map_or(page.id, |entries| entries[page.id]),
             },
             None => PageSource::File(page.path.clone()),
         }
@@ -586,10 +635,12 @@ impl Album {
 
     fn prepare_destination(&self, folder: &Path) -> io::Result<PathBuf> {
         if self.is_archive() {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "ZIP archives are read-only",
-            ));
+            let message = if self.is_epub() {
+                EPUB_READ_ONLY
+            } else {
+                "ZIP archives are read-only"
+            };
+            return Err(io::Error::new(ErrorKind::PermissionDenied, message));
         }
         fs::create_dir_all(folder)?;
         folder.canonicalize()
@@ -615,6 +666,12 @@ impl Album {
     }
 
     pub(crate) fn undo_batch(&mut self) -> BatchResult {
+        if self.is_epub() {
+            return BatchResult::failed(io::Error::new(
+                ErrorKind::PermissionDenied,
+                EPUB_READ_ONLY,
+            ));
+        }
         let Some(mut batch) = self.history.pop() else {
             return BatchResult::failed(io::Error::new(ErrorKind::NotFound, "no move to undo"));
         };

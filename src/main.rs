@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod desktop;
 mod dimensions;
+mod epub;
 mod gallery;
 mod gallery_view;
 mod input;
@@ -33,7 +34,7 @@ use crate::{album::Album, app::Viewer, config::Config, update::Update};
     group(ArgGroup::new("update").args(["check_update", "self_update"]).conflicts_with("viewer"))
 )]
 struct Args {
-    /// Image, video, directory, or ZIP/CBZ archive to open.
+    /// Image, video, directory, ZIP/CBZ archive, or DRM-free image EPUB to open.
     path: Option<PathBuf>,
     /// Load this teravars TOML file or discover config files in this directory.
     #[arg(short, long)]

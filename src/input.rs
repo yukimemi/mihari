@@ -101,6 +101,40 @@ mod image_action_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoAction {
+    Toggle,
+    Seek(i32),
+    Volume(i8),
+}
+
+impl VideoAction {
+    pub(crate) fn from_event(event: &Event, video_view: bool) -> Option<Self> {
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if !video_view || modifiers.alt || modifiers.ctrl || modifiers.mac_cmd {
+            return None;
+        }
+        let step = if modifiers.shift { 30 } else { 5 };
+        match key {
+            Key::Space if !modifiers.shift && !repeat => Some(Self::Toggle),
+            Key::ArrowLeft => Some(Self::Seek(-step)),
+            Key::ArrowRight => Some(Self::Seek(step)),
+            Key::ArrowUp if !modifiers.shift => Some(Self::Volume(1)),
+            Key::ArrowDown if !modifiers.shift => Some(Self::Volume(-1)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     Previous,

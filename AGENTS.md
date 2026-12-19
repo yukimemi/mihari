@@ -443,3 +443,7 @@ to check.
 - Keep the application icon assets and resource build project-owned. For eframe, a PNG can be embedded in the viewport; on Windows, embed a multi-size ICO in the executable if Explorer should display it. Verify both against the built app.
 - Release archives contain the Cargo binary, not platform installers. Set the repository variable `RUST_GUI_BIN_NAME` if the executable name differs from the repository name. Crates.io publishing is disabled unless `RUST_GUI_PUBLISH` is set to `true` and `CARGO_REGISTRY_TOKEN` is configured.
 <!-- kata:agents:rust-gui:end -->
+
+### Mihari build workflows
+
+The kata-managed `.github/workflows/ci.yml` and `.github/workflows/gui-release.yml` install Mihari's native media build dependencies through the repository-owned `.github/actions/setup-build-deps/action.yml` hook. Change the action, not the generated workflows, when build prerequisites change.

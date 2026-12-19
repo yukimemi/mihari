@@ -12,12 +12,35 @@ pub(crate) const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jxl", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "pbm", "pgm", "ppm",
     "pam", "pnm",
 ];
+// Local video containers supported by alhazen-core's native demuxers.
+pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts"];
 pub(crate) const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz"];
 const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageKind {
+    Image,
+    Video,
+}
+
+impl PageKind {
+    fn from_path(path: &Path, explicit: bool) -> Option<Self> {
+        if has_extension(path, EXTENSIONS) {
+            Some(Self::Image)
+        } else if has_extension(path, VIDEO_EXTENSIONS)
+            && (explicit || !has_extension(path, &["ts"]))
+        {
+            Some(Self::Video)
+        } else {
+            None
+        }
+    }
+}
 
 pub(crate) struct Page {
     pub(crate) id: usize,
     pub(crate) path: PathBuf,
+    pub(crate) kind: PageKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +114,8 @@ impl BatchResult {
 #[derive(Default)]
 pub(crate) struct Album {
     pages: Vec<Page>,
+    // Sorted positions delimit image runs without scanning the album on repaint.
+    video_indices: Vec<usize>,
     archive: Option<Arc<Archive>>,
     active: usize,
     spread_shifted: bool,
@@ -104,24 +129,25 @@ impl Album {
         let path = path.canonicalize()?;
         let kind = fs::metadata(&path)?.file_type();
         if kind.is_dir() {
-            return Self::scan([Ok(path)], recurse);
+            return Self::scan([Ok(path)], recurse, None);
         }
         if kind.is_file() && has_extension(&path, ARCHIVE_EXTENSIONS) {
             return Self::open_archive(path);
         }
-        if !kind.is_file() || !is_image(&path) {
+        if !kind.is_file() || PageKind::from_path(&path, true).is_none() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "expected a folder, supported image, or ZIP/CBZ archive",
+                "expected a folder, supported image or video, or ZIP/CBZ archive",
             ));
         }
         let folder = path.parent().unwrap().to_path_buf();
-        let mut album = Self::scan([Ok(folder)], recurse)?;
+        let explicit_ts = has_extension(&path, &["ts"]).then_some(path.as_path());
+        let mut album = Self::scan([Ok(folder)], recurse, explicit_ts)?;
         album.active = album
             .pages
             .iter()
             .position(|page| page.path == path)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "image not found in its folder"))?;
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "file not found in its folder"))?;
         Ok(album)
     }
 
@@ -139,7 +165,7 @@ impl Album {
             let Some(path) = entry.enclosed_name() else {
                 continue;
             };
-            if is_image(&path)
+            if has_extension(&path, EXTENSIONS)
                 && !path.components().any(|part| part.as_os_str() == "__MACOSX")
                 && !path
                     .file_name()
@@ -147,7 +173,11 @@ impl Album {
                     .to_string_lossy()
                     .starts_with("._")
             {
-                pages.push(Page { id: index, path });
+                pages.push(Page {
+                    id: index,
+                    path,
+                    kind: PageKind::Image,
+                });
             }
         }
         if pages.is_empty() {
@@ -226,12 +256,13 @@ impl Album {
             path.canonicalize()
                 .map_err(|error| folder_error(path, error))
         });
-        Self::scan(roots, recurse)
+        Self::scan(roots, recurse, None)
     }
 
     fn scan(
         roots: impl IntoIterator<Item = io::Result<PathBuf>>,
         recurse: bool,
+        explicit_ts: Option<&Path>,
     ) -> io::Result<Self> {
         let mut album = Self::default();
         let mut pending = Vec::new();
@@ -243,19 +274,21 @@ impl Album {
                     continue;
                 }
                 album
-                    .append_images(&folder, recurse, &mut pending)
+                    .append_pages(&folder, recurse, &mut pending, explicit_ts)
                     .map_err(|error| folder_error(&folder, error))?;
                 seen.insert(folder);
             }
         }
+        album.rebuild_video_indices();
         Ok(album)
     }
 
-    fn append_images(
+    fn append_pages(
         &mut self,
         folder: &Path,
         recurse: bool,
         pending: &mut Vec<PathBuf>,
+        explicit_ts: Option<&Path>,
     ) -> io::Result<()> {
         let first_page = self.pages.len();
         let first_dir = pending.len();
@@ -264,17 +297,19 @@ impl Album {
             let kind = entry.file_type()?;
             if kind.is_file() {
                 let path = entry.path();
-                if is_image(&path) {
-                    self.pages.push(Page {
-                        id: self.pages.len(),
-                        path,
-                    });
+                if let Some(kind) = PageKind::from_path(&path, explicit_ts == Some(path.as_path()))
+                {
+                    self.pages.push(Page { id: 0, path, kind });
                 }
             } else if recurse && kind.is_dir() && !kind.is_symlink() {
                 pending.push(entry.path());
             }
         }
         self.pages[first_page..].sort_unstable_by(|a, b| compare_names(&a.path, &b.path));
+        // Local IDs preserve the original album order even while some pages are moved out.
+        for (index, page) in self.pages[first_page..].iter_mut().enumerate() {
+            page.id = first_page + index;
+        }
         pending[first_dir..].sort_unstable_by(|a, b| compare_names(b, a));
         Ok(())
     }
@@ -287,32 +322,120 @@ impl Album {
         self.active
     }
 
+    pub(crate) fn video_pages(&self) -> impl Iterator<Item = &Page> {
+        self.video_indices
+            .iter()
+            .map(move |&index| &self.pages[index])
+    }
+
+    fn rebuild_video_indices(&mut self) {
+        self.video_indices.clear();
+        self.video_indices.extend(
+            self.pages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, page)| (page.kind == PageKind::Video).then_some(index)),
+        );
+    }
+
+    fn image_run(&self) -> Range<usize> {
+        let boundary = self
+            .video_indices
+            .partition_point(|&index| index < self.active);
+        let start = if boundary == 0 {
+            0
+        } else {
+            self.video_indices[boundary - 1] + 1
+        };
+        let end = self
+            .video_indices
+            .get(boundary)
+            .copied()
+            .unwrap_or(self.pages.len());
+        start..end
+    }
+
+    fn run_has_cover(cover: bool, run_start: usize) -> bool {
+        cover && run_start == 0
+    }
+
+    fn visible_image_spread(&self, cover: bool, run: &Range<usize>) -> Range<usize> {
+        let first_pair =
+            run.start + usize::from(Self::run_has_cover(cover, run.start) != self.spread_shifted);
+        if self.active < first_pair {
+            return self.active..self.active + 1;
+        }
+        let start = self.active - (self.active - first_pair) % 2;
+        start..(start + 2).min(run.end)
+    }
+
     pub(crate) fn visible(&self, spread: bool, cover: bool) -> Range<usize> {
-        let len = self.pages.len();
-        if len == 0 {
+        let Some(page) = self.pages.get(self.active) else {
             return 0..0;
+        };
+        if !spread || page.kind == PageKind::Video {
+            return self.active..self.active + 1;
         }
-        let active = self.active;
-        let first_pair = usize::from(cover != self.spread_shifted);
-        if !spread || active < first_pair {
-            return active..active + 1;
+        self.visible_image_spread(cover, &self.image_run())
+    }
+
+    /// Moves one displayed spread (or single page), without recording a jump.
+    pub(crate) fn step_display(
+        &mut self,
+        forward: bool,
+        wrap: bool,
+        spread: bool,
+        cover: bool,
+    ) -> bool {
+        let visible = self.visible(spread, cover);
+        let len = self.pages.len();
+        if visible.is_empty() || wrap && visible.len() == len {
+            return false;
         }
-        let start = active - (active - first_pair) % 2;
-        start..(start + 2).min(len)
+        self.active = if forward {
+            if visible.end < len {
+                visible.end
+            } else if wrap {
+                0
+            } else {
+                return false;
+            }
+        } else if let Some(previous) = visible.start.checked_sub(1) {
+            previous
+        } else if wrap {
+            len - 1
+        } else {
+            return false;
+        };
+        if !forward {
+            self.active = self.visible(spread, cover).start;
+        }
+        true
     }
 
     pub(crate) fn shift_spread(&mut self, cover: bool, forward: bool) -> bool {
-        let start = self.visible(true, cover).start;
-        let start = if forward {
-            (start + 1 < self.pages.len()).then_some(start + 1)
-        } else {
-            start.checked_sub(1)
-        };
-        let Some(start) = start else {
+        let Some(Page {
+            kind: PageKind::Image,
+            ..
+        }) = self.pages.get(self.active)
+        else {
             return false;
         };
-        self.spread_shifted = start % 2 != usize::from(cover);
-        self.select(start);
+        let run = self.image_run();
+        let start = self.visible_image_spread(cover, &run).start;
+        let shifted = if forward {
+            start + 1
+        } else if let Some(previous) = start.checked_sub(1) {
+            previous
+        } else {
+            return false;
+        };
+        if !run.contains(&shifted) {
+            return false;
+        }
+        self.spread_shifted =
+            !(shifted - run.start).is_multiple_of(2) != Self::run_has_cover(cover, run.start);
+        self.select(shifted);
         true
     }
 
@@ -402,21 +525,29 @@ impl Album {
 
     pub(crate) fn move_active(&mut self, folder: &Path) -> io::Result<()> {
         let index = self.active;
-        if self.pages.get(index).is_none() {
+        let Some(page) = self.pages.get(index) else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "no active image to move",
+            ));
+        };
+        if page.kind == PageKind::Video {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "videos cannot be moved",
             ));
         }
         let folder = self.prepare_destination(folder)?;
         let moved = self.move_page(index, &folder)?;
         self.history.push(vec![moved]);
+        self.refresh_video_indices();
         self.select(index);
         Ok(())
     }
 
     pub(crate) fn move_selected(&mut self, ids: &HashSet<usize>, folder: &Path) -> BatchResult {
-        let Some(last) = self.pages.iter().rposition(|page| ids.contains(&page.id)) else {
+        let selected_image = |page: &Page| page.kind == PageKind::Image && ids.contains(&page.id);
+        let Some(last) = self.pages.iter().rposition(selected_image) else {
             return BatchResult::default();
         };
         let folder = match self.prepare_destination(folder) {
@@ -427,7 +558,7 @@ impl Album {
         let mut moves = Vec::new();
         let mut failures = 0;
         for index in (0..=last).rev() {
-            if !ids.contains(&self.pages[index].id) {
+            if !selected_image(&self.pages[index]) {
                 continue;
             }
             match self.move_page(index, &folder) {
@@ -446,6 +577,7 @@ impl Album {
         }
         if !moves.is_empty() {
             self.history.push(moves);
+            self.refresh_video_indices();
             self.select(self.active);
         }
         result.error = batch_error(result.error, failures);
@@ -474,6 +606,12 @@ impl Album {
             destination,
             index,
         })
+    }
+
+    fn refresh_video_indices(&mut self) {
+        if !self.video_indices.is_empty() {
+            self.rebuild_video_indices();
+        }
     }
 
     pub(crate) fn undo_batch(&mut self) -> BatchResult {
@@ -506,6 +644,7 @@ impl Album {
             self.history.push(pending);
         }
         if let Some(index) = first {
+            self.refresh_video_indices();
             self.active = index;
         }
         result
@@ -534,10 +673,6 @@ fn batch_error(first: Option<io::Error>, count: usize) -> Option<io::Error> {
             )
         })
     }
-}
-
-fn is_image(path: &Path) -> bool {
-    has_extension(path, EXTENSIONS)
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -604,10 +739,215 @@ mod tests {
                 .map(|id| Page {
                     id,
                     path: PathBuf::new(),
+                    kind: PageKind::Image,
                 })
                 .collect(),
             ..Album::default()
         }
+    }
+
+    #[test]
+    fn ambiguous_ts_files_require_an_explicit_open() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        fs::write(folder.path().join("1.png"), [])?;
+        fs::write(folder.path().join("2.ts"), b"export const page = 2;\n")?;
+        let video = folder.path().join("3.TS");
+        fs::write(&video, [])?;
+        fs::write(folder.path().join("4.m2ts"), [])?;
+        fs::write(folder.path().join("5.png"), [])?;
+        let names = |album: &Album| {
+            album
+                .pages()
+                .iter()
+                .map(|page| {
+                    page.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&Album::open(folder.path(), false)?),
+            ["1.png", "4.m2ts", "5.png"]
+        );
+        let album = Album::open(&video, false)?;
+        assert_eq!(names(&album), ["1.png", "3.TS", "4.m2ts", "5.png"]);
+        assert_eq!(album.active(), 1);
+        assert_eq!(album.pages()[1].kind, PageKind::Video);
+        Ok(())
+    }
+
+    #[test]
+    fn local_media_interleave_naturally_and_positional_video_selects_its_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("subdir");
+        fs::create_dir(&child).unwrap();
+        for name in [
+            "scene10.png",
+            "scene2.MP4",
+            "scene1.png",
+            "scene3.avi",
+            "scene4.m4a",
+        ] {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        fs::write(child.join("scene20.webm"), []).unwrap();
+        let video = dir.path().join("scene2.MP4");
+        let album = Album::open(&video, true).unwrap();
+        assert_eq!(album.active(), 1);
+        assert!(matches!(
+            album.source(&album.pages()[album.active()]),
+            PageSource::File(path) if path == video.canonicalize().unwrap()
+        ));
+        let listed = album
+            .pages()
+            .iter()
+            .map(|page| (page.path.file_name().unwrap().to_str().unwrap(), page.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                ("scene1.png", PageKind::Image),
+                ("scene2.MP4", PageKind::Video),
+                ("scene10.png", PageKind::Image),
+                ("scene20.webm", PageKind::Video),
+            ]
+        );
+        assert_eq!(
+            Album::open(&dir.path().join("scene3.avi"), false)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn archives_ignore_video_entries_even_when_they_have_supported_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("album.cbz");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for name in ["pages/10.png", "pages/4.MP4", "pages/2.PNG"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
+        drop(zip.finish().unwrap());
+        let album = Album::open(&path, false).unwrap();
+        assert_eq!(
+            album
+                .pages()
+                .iter()
+                .map(|page| (page.path.file_name().unwrap().to_str().unwrap(), page.kind))
+                .collect::<Vec<_>>(),
+            [("2.PNG", PageKind::Image), ("10.png", PageKind::Image)]
+        );
+        assert_eq!(album.visible(true, false), 0..2);
+
+        let path = dir.path().join("videos.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file("video.mkv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        drop(zip.finish().unwrap());
+        assert_eq!(
+            Album::open(&path, false).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn mixed_spreads_step_both_ways_and_wrap_at_displayed_bounds() {
+        let mut album = album(12);
+        for index in [3, 4, 9] {
+            album.pages[index].kind = PageKind::Video;
+        }
+        album.rebuild_video_indices();
+        let paired = [0..2, 2..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
+        let covers = [0..1, 1..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
+        for (cover, expected) in [(false, &paired[..]), (true, &covers[..])] {
+            album.select(0);
+            assert!(!album.step_display(false, false, true, cover));
+            for range in &expected[..expected.len() - 1] {
+                assert_eq!(&album.visible(true, cover), range);
+                assert!(album.step_display(true, false, true, cover));
+            }
+            // Movement is based on the displayed range, not the selected side.
+            album.select(11);
+            assert_eq!(album.visible(true, cover), *expected.last().unwrap());
+            assert!(!album.step_display(true, false, true, cover));
+            assert!(album.step_display(true, true, true, cover));
+            assert_eq!(album.visible(true, cover), expected[0]);
+            for range in expected.iter().rev() {
+                assert!(album.step_display(false, true, true, cover));
+                assert_eq!(album.active(), range.start);
+                assert_eq!(&album.visible(true, cover), range);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_spread_shift_is_relative_to_the_image_run_and_does_not_cross_video() {
+        for (video, cover) in [(2, false), (2, true), (0, true)] {
+            let mut album = album(7);
+            album.pages[video].kind = PageKind::Video;
+            album.rebuild_video_indices();
+            let first_image = video + 1;
+            album.select(first_image);
+            assert_eq!(album.visible(true, cover), first_image..first_image + 2);
+            assert!(!album.shift_spread(cover, false));
+            assert!(album.shift_spread(cover, true));
+            assert_eq!(album.visible(true, cover), first_image + 1..first_image + 3);
+            assert!(album.shift_spread(cover, false));
+            assert_eq!(album.visible(true, cover), first_image..first_image + 2);
+            album.select(video);
+            assert!(!album.shift_spread(cover, true));
+            assert!(!album.shift_spread(cover, false));
+            assert_eq!(album.visible(true, cover), video..video + 1);
+        }
+    }
+
+    #[test]
+    fn only_images_move_and_undo_updates_mixed_spread_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["1.png", "2.mov", "3.png", "4.png"] {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        let video = dir.path().join("2.mov");
+        let sorted = dir.path().join("sorted");
+        let mut album = Album::open(&video, false).unwrap();
+        let video_id = album.pages()[album.active()].id;
+        let image_id = album.pages()[0].id;
+        assert_eq!(
+            album.move_active(&sorted).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let moved = album.move_selected(&HashSet::from([video_id]), &sorted);
+        assert!(moved.ids.is_empty());
+        assert!(moved.error.is_none());
+        assert!(!sorted.exists());
+        assert_eq!(
+            album.undo_batch().error.unwrap().kind(),
+            ErrorKind::NotFound
+        );
+
+        let moved = album.move_selected(&HashSet::from([image_id, video_id]), &sorted);
+        assert_eq!(moved.ids, [image_id]);
+        assert!(moved.error.is_none());
+        assert!(sorted.join("1.png").is_file());
+        assert!(video.is_file());
+        assert!(!sorted.join("2.mov").exists());
+        assert_eq!(album.visible(true, false), 0..1);
+        album.select(1);
+        assert_eq!(album.visible(true, false), 1..3);
+
+        let undone = album.undo_batch();
+        assert_eq!(undone.ids, [image_id]);
+        assert!(undone.error.is_none());
+        assert!(dir.path().join("1.png").is_file());
+        assert_eq!(album.visible(true, false), 0..1);
+        album.select(2);
+        assert_eq!(album.visible(true, false), 2..4);
     }
 
     #[test]

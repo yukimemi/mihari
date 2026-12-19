@@ -6,10 +6,16 @@ mod dimensions;
 mod gallery;
 mod gallery_view;
 mod input;
+#[cfg(target_os = "linux")]
+mod linux_audio;
 mod loader;
+#[cfg(all(windows, target_env = "msvc"))]
+mod media_foundation;
 mod thumb_disk;
 mod thumbnail;
 mod update;
+mod video;
+mod video_rotation;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -27,7 +33,7 @@ use crate::{album::Album, app::Viewer, config::Config, update::Update};
     group(ArgGroup::new("update").args(["check_update", "self_update"]).conflicts_with("viewer"))
 )]
 struct Args {
-    /// Image, directory, or ZIP/CBZ archive to open.
+    /// Image, video, directory, or ZIP/CBZ archive to open.
     path: Option<PathBuf>,
     /// Load this teravars TOML file or discover config files in this directory.
     #[arg(short, long)]

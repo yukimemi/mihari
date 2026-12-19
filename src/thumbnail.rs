@@ -14,7 +14,7 @@ use std::{
 use eframe::egui;
 
 use crate::{
-    album::{Album, PageSource},
+    album::{Album, PageKind, PageSource},
     loader::decode_thumbnail,
     thumb_disk::{DiskCache, Stamp, source_stamp},
 };
@@ -520,7 +520,13 @@ impl ThumbnailLoader {
         // Reserve enough space for every visible thumbnail, including square images.
         // Reduce resolution on unusually dense viewports rather than omit cells or
         // continuously evict and reload visible textures.
-        let budget_side = (MAX_TEXTURE_BYTES / 4 / visible.len().max(1)).isqrt();
+        let pages = album.pages();
+        let page_at = |index: usize| &pages[order.map_or(index, |order| order[index])];
+        let visible_images = visible
+            .clone()
+            .filter(|&index| page_at(index).kind == PageKind::Image)
+            .count();
+        let budget_side = (MAX_TEXTURE_BYTES / 4 / visible_images.max(1)).isqrt();
         let side = requested.min(budget_side.max(1)) as u32;
         if self.side != side {
             self.clear();
@@ -537,19 +543,20 @@ impl ThumbnailLoader {
         }
         self.previous_start = Some(visible.start);
 
-        self.cache.visible_entries = visible.len();
+        self.cache.visible_entries = visible_images;
         let capacity = MAX_CACHE_ENTRIES
-            .max(visible.len())
+            .max(visible_images)
             .min(MAX_TEXTURE_BYTES / (4 * (side as usize).pow(2)));
         let now = Instant::now();
         self.frame += 1;
         self.clock += capacity as u64;
         let mut next_check = None;
-        for (offset, (index, visible)) in priority(visible, retained, self.forward)
+        for (offset, (page, visible)) in priority(visible, retained, self.forward)
+            .map(|(index, visible)| (page_at(index), visible))
+            .filter(|(page, _)| page.kind == PageKind::Image)
             .take(capacity)
             .enumerate()
         {
-            let page = &album.pages()[order.map_or(index, |order| order[index])];
             let source = album.source(page);
             let entry = self.by_id.entry(page.id).or_insert_with(|| PageKey {
                 key: Arc::new(SourceKey::new(&source, side)),

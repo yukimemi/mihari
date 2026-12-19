@@ -13,14 +13,18 @@ use eframe::egui::{
 };
 
 use crate::{
-    album::{ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EXTENSIONS, Page},
+    album::{
+        ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EXTENSIONS, Page, PageKind, VIDEO_EXTENSIONS,
+    },
     config::{Config, Direction},
     desktop::Desktop,
     dimensions::DimensionLoader,
-    gallery::{Gallery, GalleryAction, Layout, SearchKey},
-    input::{Action, ImageAction, has_copy_key},
+    gallery::{Gallery, GalleryAction, Layout, SearchKey, paint_video_badge},
+    input::{Action, ImageAction, VideoAction, has_copy_key},
     loader::Loader,
     thumbnail::ThumbnailLoader,
+    video::{Playback, VideoStatus},
+    video_rotation::Rotation,
 };
 
 const BACKGROUND: Color32 = Color32::from_gray(18);
@@ -50,6 +54,60 @@ fn file_name(page: &Page) -> String {
 struct Slideshow {
     deadline: Option<Instant>,
     on_top: bool,
+    held: bool,
+}
+
+enum SlideContent {
+    Waiting,
+    Timed,
+    Ended,
+}
+
+impl SlideContent {
+    fn video(status: &VideoStatus, has_pending_frame: impl FnOnce() -> bool) -> Self {
+        match status {
+            VideoStatus::Ended if !has_pending_frame() => Self::Ended,
+            VideoStatus::Error(_) => Self::Timed,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlideStep {
+    Wait,
+    RepaintIn(Duration),
+    Advance,
+    Replay,
+}
+
+impl Slideshow {
+    fn step(
+        &mut self,
+        now: Instant,
+        delay: Duration,
+        content: SlideContent,
+        single: bool,
+    ) -> SlideStep {
+        if self.held {
+            return SlideStep::Wait;
+        }
+        match content {
+            SlideContent::Waiting => SlideStep::Wait,
+            SlideContent::Ended if single => SlideStep::Replay,
+            SlideContent::Ended => SlideStep::Advance,
+            SlideContent::Timed if single => SlideStep::Wait,
+            SlideContent::Timed => {
+                let deadline = *self.deadline.get_or_insert(now + delay);
+                if now >= deadline {
+                    self.deadline = None;
+                    SlideStep::Advance
+                } else {
+                    SlideStep::RepaintIn(deadline - now)
+                }
+            }
+        }
+    }
 }
 
 struct ArchivePrompt {
@@ -62,6 +120,7 @@ struct MovePrompt {
     destination: PathBuf,
     ids: HashSet<usize>,
     hidden: usize,
+    skipped_videos: usize,
     shown_at: Option<u64>,
 }
 
@@ -115,6 +174,10 @@ pub(crate) struct Viewer {
     thumbs: ThumbnailLoader,
     dims: DimensionLoader,
     desktop: Desktop,
+    video: Playback,
+    video_id: Option<usize>,
+    video_playing: bool,
+    volume: u8,
     show_name: bool,
     show_resolution: bool,
     config: Config,
@@ -144,6 +207,10 @@ impl Viewer {
             thumbs: ThumbnailLoader::new(ctx.clone())?,
             dims: DimensionLoader::new(ctx.clone())?,
             desktop: Desktop::new(ctx.clone())?,
+            video: Playback::new(ctx.clone())?,
+            video_id: None,
+            video_playing: false,
+            volume: 100,
             show_name: false,
             show_resolution: false,
             spread: config.spread,
@@ -187,6 +254,9 @@ impl Viewer {
 
     fn stop_slideshow(&mut self, ctx: &Context) {
         if self.slideshow.take().is_some() {
+            if self.video_id.is_some() {
+                self.play_video(false);
+            }
             self.apply_top(ctx);
         }
     }
@@ -230,16 +300,17 @@ impl Viewer {
             dialog = dialog.set_directory(dir);
         }
         let path = if folder {
-            dialog.set_title("Open image folder").pick_folder()
+            dialog.set_title("Open media folder").pick_folder()
         } else {
             let extensions: Vec<_> = EXTENSIONS
                 .iter()
+                .chain(VIDEO_EXTENSIONS)
                 .chain(ARCHIVE_EXTENSIONS)
                 .copied()
                 .collect();
             dialog
-                .set_title("Open image or comic archive")
-                .add_filter("Images and ZIP/CBZ archives", &extensions)
+                .set_title("Open image, video or comic archive")
+                .add_filter("Images, videos and ZIP/CBZ archives", &extensions)
                 .pick_file()
         };
         if let Some(path) = path {
@@ -250,6 +321,7 @@ impl Viewer {
 
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
+        self.close_video();
         self.saved_gallery = None;
         self.archive_prompt = None;
         self.move_prompt = None;
@@ -372,10 +444,16 @@ impl Viewer {
         let modal = egui::Modal::new(egui::Id::unique("move_selection")).show(ctx, |ui| {
             ui.heading("Move selected images?");
             ui.label(format!(
-                "{} images ({} hidden by filter)",
-                prompt.ids.len(),
+                "{} selected ({} hidden by filter)",
+                prompt.ids.len() + prompt.skipped_videos,
                 prompt.hidden
             ));
+            if prompt.skipped_videos != 0 {
+                ui.label(format!(
+                    "{} video(s) will be skipped",
+                    prompt.skipped_videos
+                ));
+            }
             ui.label(prompt.destination.display().to_string());
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
@@ -385,7 +463,7 @@ impl Viewer {
                 if cancel.clicked() {
                     ui.close();
                 }
-                let confirm = ui.button("Move images");
+                let confirm = ui.button("Move files");
                 ready && confirm.clicked()
             })
             .inner
@@ -429,10 +507,10 @@ impl Viewer {
     }
 
     fn move_selection(&mut self, prompt: MovePrompt, ctx: &Context) {
+        use std::fmt::Write as _;
         let mut focus = self.gallery_focus();
         let leading = focus.map_or(&[][..], |(index, _)| &self.album.pages()[..index]);
         let leading_ids: HashSet<_> = leading.iter().map(|page| page.id).collect();
-        let count = prompt.ids.len();
         let result = self.album.move_selected(&prompt.ids, &prompt.destination);
         if let Some((index, _)) = &mut focus {
             *index -= result
@@ -442,15 +520,18 @@ impl Viewer {
                 .count();
         }
         self.refresh_after_move(&result.ids, focus, ctx);
-        self.notice = Some(if let Some(error) = result.error {
-            format!("Moved {}/{}: {error}", result.ids.len(), count)
+        let mut notice = if let Some(error) = result.error {
+            format!("Moved {}/{}: {error}", result.ids.len(), prompt.ids.len())
         } else {
             format!("Moved {}  ·  u to undo", result.ids.len())
-        });
+        };
+        if prompt.skipped_videos != 0 {
+            let _ = write!(notice, "  ·  Skipped {} video(s)", prompt.skipped_videos);
+        }
+        self.notice = Some(notice);
     }
 
     fn undo_move(&mut self, ctx: &Context) {
-        self.stop_slideshow(ctx);
         let focus = self.gallery_focus();
         let result = self.album.undo_batch();
         self.refresh_after_move(&result.ids, focus, ctx);
@@ -459,6 +540,71 @@ impl Viewer {
         } else {
             format!("Restored {}", result.ids.len())
         });
+    }
+
+    fn close_video(&mut self) {
+        if self.video_id.take().is_some() {
+            self.video.close();
+            self.video_playing = false;
+        }
+    }
+
+    fn sync_video(&mut self) {
+        let page = if self.gallery.is_none() {
+            self.album
+                .pages()
+                .get(self.album.active())
+                .filter(|page| page.kind == PageKind::Video)
+        } else {
+            None
+        };
+        if page.map(|page| page.id) == self.video_id {
+            return;
+        }
+        if let Some(slide) = &mut self.slideshow {
+            slide.held = false;
+            slide.deadline = None;
+        }
+        if let Some(page) = page {
+            self.video_id = Some(page.id);
+            self.video_playing = self.slideshow.is_some();
+            self.video.open(&page.path, self.video_playing);
+        } else {
+            self.close_video();
+        }
+    }
+
+    fn play_video(&mut self, playing: bool) {
+        self.video_playing = playing;
+        self.video.set_playing(playing);
+    }
+
+    fn video_key(&mut self, action: VideoAction) {
+        self.g_pending = false;
+        self.notice = None;
+        match action {
+            VideoAction::Toggle => {
+                let playing =
+                    matches!(self.video.status(), VideoStatus::Ended) || !self.video_playing;
+                self.play_video(playing);
+                if let Some(slide) = &mut self.slideshow {
+                    slide.held = !playing;
+                    slide.deadline = None;
+                }
+            }
+            VideoAction::Seek(seconds) => {
+                if matches!(self.video.status(), VideoStatus::Ended) {
+                    self.video_playing = self.slideshow.as_ref().is_some_and(|slide| !slide.held);
+                }
+                // EOF can also arrive on the worker after this input was handled.
+                self.video
+                    .seek_relative(f64::from(seconds), self.video_playing);
+            }
+            VideoAction::Volume(step) => {
+                self.volume = self.volume.saturating_add_signed(step * 5).min(100);
+                self.video.set_audio(f32::from(self.volume) / 100., false);
+            }
+        }
     }
 
     fn key(
@@ -471,6 +617,7 @@ impl Viewer {
         let g_pending = std::mem::take(&mut self.g_pending);
         match action {
             Action::Quit => {
+                self.close_video();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return false;
             }
@@ -493,20 +640,21 @@ impl Viewer {
         }
         let visible = self.visible();
         match action {
-            Action::Previous if visible.start > 0 => {
-                self.album.select(visible.start - 1);
-                self.album.select(self.visible().start);
-            }
-            Action::Next if visible.end < self.album.pages().len() => {
-                self.album.select(visible.end)
-            }
-            Action::Previous | Action::Next if !repeat => {
-                let direction = if matches!(action, Action::Previous) {
-                    ArchiveDirection::Previous
-                } else {
-                    ArchiveDirection::Next
-                };
-                self.prompt_adjacent_archive(direction);
+            Action::Previous | Action::Next => {
+                let forward = matches!(action, Action::Next);
+                if self
+                    .album
+                    .step_display(forward, false, self.spread, self.config.cover)
+                {
+                    return true;
+                }
+                if !repeat {
+                    self.prompt_adjacent_archive(if forward {
+                        ArchiveDirection::Next
+                    } else {
+                        ArchiveDirection::Previous
+                    });
+                }
                 return false;
             }
             Action::ShiftSpreadBackward | Action::ShiftSpreadForward if self.spread => {
@@ -561,25 +709,36 @@ impl Viewer {
                 });
             }
             Action::Move(key) => {
-                self.stop_slideshow(ctx);
                 if let Some(page) = self.album.pages().get(self.album.active()) {
                     let id = page.id;
-                    match self.album.move_active(&self.config.move_keys[&key]) {
-                        Ok(()) => {
-                            self.refresh_after_move(&[id], None, ctx);
-                            self.notice = Some("Moved  ·  u to undo".to_owned());
+                    if page.kind == PageKind::Video {
+                        self.notice = Some("Videos cannot be moved".into());
+                    } else {
+                        self.stop_slideshow(ctx);
+                        match self.album.move_active(&self.config.move_keys[&key]) {
+                            Ok(()) => {
+                                self.refresh_after_move(&[id], None, ctx);
+                                self.notice = Some("Moved  ·  u to undo".into());
+                            }
+                            Err(error) => self.notice = Some(format!("Move failed: {error}")),
                         }
-                        Err(error) => self.notice = Some(format!("Move failed: {error}")),
                     }
                 }
             }
-            Action::Undo => self.undo_move(ctx),
+            Action::Undo => {
+                self.stop_slideshow(ctx);
+                self.undo_move(ctx);
+            }
             Action::Slideshow if self.slideshow.is_some() => self.stop_slideshow(ctx),
             Action::Slideshow if !visible.is_empty() => {
                 self.slideshow = Some(Slideshow {
                     deadline: None,
                     on_top: self.manual_top || self.config.slideshow_always_on_top,
+                    held: false,
                 });
+                if self.video_id.is_some() {
+                    self.play_video(true);
+                }
                 self.apply_top(ctx);
             }
             Action::Top => {
@@ -601,6 +760,7 @@ impl Viewer {
 
     fn enter_gallery(&mut self, ctx: &Context) {
         self.stop_slideshow(ctx);
+        self.close_video();
         let active = self.album.active();
         let (mut gallery, target) = if let Some((id, mut gallery)) = self.saved_gallery.take() {
             match self.album.pages().iter().position(|page| page.id == id) {
@@ -668,16 +828,28 @@ impl Viewer {
             }
             GalleryAction::Move(key) => {
                 if gallery.selected_ids().is_empty() {
-                    self.notice = Some("No images selected  ·  Space to select".to_owned());
+                    self.notice = Some("No files selected  ·  Space to select".to_owned());
                 } else if self.album.is_archive() {
                     self.notice = Some("ZIP archives are read-only".to_owned());
                 } else if let Some(destination) = self.config.move_keys.get(&key) {
-                    self.move_prompt = Some(MovePrompt {
-                        destination: destination.clone(),
-                        ids: gallery.selected_ids().clone(),
-                        hidden: gallery.hidden_count(),
-                        shown_at: None,
-                    });
+                    let mut ids = gallery.selected_ids().clone();
+                    for page in self.album.video_pages() {
+                        ids.remove(&page.id);
+                    }
+                    let skipped_videos = gallery.selected_ids().len() - ids.len();
+                    if ids.is_empty() {
+                        self.notice = Some(format!(
+                            "No images selected  ·  Skipped {skipped_videos} video(s)"
+                        ));
+                    } else {
+                        self.move_prompt = Some(MovePrompt {
+                            destination: destination.clone(),
+                            ids,
+                            hidden: gallery.hidden_count(),
+                            skipped_videos,
+                            shown_at: None,
+                        });
+                    }
                 } else {
                     self.notice = Some(format!("No move destination configured for Alt+{key}"));
                 }
@@ -806,7 +978,7 @@ impl Viewer {
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0., BACKGROUND);
         if total == 0 {
-            centered(&painter, canvas, "No images  ·  Esc to return");
+            centered(&painter, canvas, "No files  ·  Esc to return");
         } else if len == 0 {
             centered(
                 &painter,
@@ -831,11 +1003,12 @@ impl Viewer {
                 vec2(layout.cell, layout.cell),
             );
             painter.rect_filled(cell, 3., Color32::from_gray(36));
-            Self::paint_page(
-                &painter,
-                cell.shrink(3_f32.min(layout.cell / 4.)),
-                self.thumbs.get(page.id),
-            );
+            let bounds = cell.shrink(3_f32.min(layout.cell / 4.));
+            if page.kind == PageKind::Video {
+                paint_video_badge(&painter, bounds);
+            } else {
+                Self::paint_page(&painter, bounds, self.thumbs.get(page.id));
+            }
             if gallery.selected_ids().contains(&page.id) {
                 painter.rect_filled(cell, 3., Color32::from_rgba_unmultiplied(40, 160, 90, 55));
                 let badge = cell.left_top() + vec2(13., 13.);
@@ -857,7 +1030,7 @@ impl Viewer {
             if self.show_name {
                 lines.push(file_name(page));
             }
-            if self.show_resolution {
+            if self.show_resolution && page.kind == PageKind::Image {
                 lines.push(resolution_text(&self.dims, page.id));
             }
             for (line, text) in lines.into_iter().enumerate() {
@@ -885,13 +1058,17 @@ impl Viewer {
                 popup.min,
                 pos2(popup.right(), popup.bottom() - label_height),
             );
-            let image = self
-                .loader
-                .get(page.id)
-                .or_else(|| self.thumbs.get(page.id).filter(|result| result.is_ok()));
-            Self::paint_page(&painter, bounds, image);
+            if page.kind == PageKind::Video {
+                paint_video_badge(&painter, bounds);
+            } else {
+                let image = self
+                    .loader
+                    .get(page.id)
+                    .or_else(|| self.thumbs.get(page.id).filter(|result| result.is_ok()));
+                Self::paint_page(&painter, bounds, image);
+            }
             let mut text = format!("{}  ·  {} / {}", file_name(page), gallery.focused + 1, len);
-            if self.show_resolution {
+            if self.show_resolution && page.kind == PageKind::Image {
                 text.push_str("  ·  ");
                 text.push_str(&resolution_text(&self.dims, page.id));
             }
@@ -987,32 +1164,129 @@ impl Viewer {
         let Some(slide) = &mut self.slideshow else {
             return false;
         };
+        if self.help || self.archive_prompt.is_some() {
+            return false;
+        }
         let pages = self.album.pages();
-        if self.help
-            || self.archive_prompt.is_some()
-            || visible.len() == pages.len()
-            || pages[visible.clone()]
-                .iter()
-                .any(|page| self.loader.get(page.id).is_none())
+        let content = if self.video_id.is_some() {
+            SlideContent::video(self.video.status(), || self.video.has_pending_frame())
+        } else if pages[visible.clone()]
+            .iter()
+            .all(|page| page.kind == PageKind::Video || self.loader.get(page.id).is_some())
         {
-            return false;
-        }
-        let now = Instant::now();
-        let deadline = *slide
-            .deadline
-            .get_or_insert_with(|| now + Duration::from_secs(self.config.slideshow_seconds));
-        if deadline > now {
-            ctx.request_repaint_after(deadline - now);
-            return false;
-        }
-        slide.deadline = None;
-        self.album.select(if visible.end < pages.len() {
-            visible.end
+            SlideContent::Timed
         } else {
-            0
-        });
-        ctx.request_repaint();
-        true
+            SlideContent::Waiting
+        };
+        match slide.step(
+            Instant::now(),
+            Duration::from_secs(self.config.slideshow_seconds),
+            content,
+            visible.len() == pages.len(),
+        ) {
+            SlideStep::Wait => false,
+            SlideStep::RepaintIn(delay) => {
+                ctx.request_repaint_after(delay);
+                false
+            }
+            SlideStep::Advance => {
+                let changed = self
+                    .album
+                    .step_display(true, true, self.spread, self.config.cover);
+                if changed {
+                    ctx.request_repaint();
+                }
+                changed
+            }
+            SlideStep::Replay => {
+                self.video.restart();
+                self.video_playing = true;
+                false
+            }
+        }
+    }
+
+    fn paint_video(&self, painter: &Painter, canvas: Rect) {
+        if let VideoStatus::Error(error) = self.video.status() {
+            let text = painter.layout(
+                format!("Video could not be played\n{error}"),
+                FontId::proportional(14.),
+                TEXT,
+                (canvas.width() - 24.).max(1.),
+            );
+            painter.galley(
+                Rect::from_center_size(canvas.center(), text.size()).min,
+                text,
+                TEXT,
+            );
+        } else if let Some((id, [width, height], rotation)) = self.video.texture() {
+            let size = vec2(width as f32, height as f32);
+            let scale = (canvas.width() / size.x).min(canvas.height() / size.y);
+            let rect = Rect::from_center_size(canvas.center(), size * scale);
+            let uv = [pos2(0., 0.), pos2(1., 0.), pos2(1., 1.), pos2(0., 1.)];
+            let indices = match rotation {
+                Rotation::None => {
+                    painter.image(id, rect, Rect::from_min_max(uv[0], uv[2]), Color32::WHITE);
+                    return;
+                }
+                Rotation::Clockwise => [3, 0, 1, 2],
+                Rotation::HalfTurn => [2, 3, 0, 1],
+                Rotation::CounterClockwise => [1, 2, 3, 0],
+            };
+            let mut mesh = egui::Mesh::with_texture(id);
+            let positions = [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
+            mesh.vertices
+                .extend(
+                    positions
+                        .into_iter()
+                        .zip(indices)
+                        .map(|(pos, i)| egui::epaint::Vertex {
+                            pos,
+                            uv: uv[i],
+                            color: Color32::WHITE,
+                        }),
+                );
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            let message = match self.video.status() {
+                VideoStatus::Paused => "Paused · Space to play",
+                VideoStatus::Playing => "Playing · waiting for picture…",
+                _ => "Loading video…",
+            };
+            centered(painter, canvas, message);
+        }
+    }
+
+    fn video_status_text(&self) -> String {
+        let state = match self.video.status() {
+            VideoStatus::Idle | VideoStatus::Loading => "Loading video",
+            VideoStatus::Paused => "Paused",
+            VideoStatus::Playing => "Playing",
+            VideoStatus::Ended => "Ended · Space to replay",
+            VideoStatus::Error(_) => "Video error",
+        };
+        let mut text = format!("{}  ·  {state}", self.status);
+        if matches!(
+            self.video.status(),
+            VideoStatus::Paused | VideoStatus::Playing | VideoStatus::Ended
+        ) {
+            use std::fmt::Write as _;
+
+            let time = self.video.position() as u64;
+            let _ = write!(text, "  ·  {}:{:02}", time / 60, time % 60);
+            if let Some(duration) = self.video.duration() {
+                let time = duration as u64;
+                let _ = write!(text, " / {}:{:02}", time / 60, time % 60);
+            }
+            let _ = write!(text, "  ·  {}%", self.volume);
+        }
+        text
     }
 
     fn paint_canvas(&self, painter: &Painter, canvas: Rect, pages: &[Page]) {
@@ -1021,8 +1295,9 @@ impl Viewer {
             [] => centered(
                 painter,
                 canvas,
-                "No images  ·  o to open a file  ·  O to open a folder",
+                "No files  ·  o to open a file  ·  O to open a folder",
             ),
+            [page] if page.kind == PageKind::Video => self.paint_video(painter, canvas),
             [page] => Self::paint_page(painter, canvas, self.loader.get(page.id)),
             [first, second] => {
                 let (left, right) = match self.direction {
@@ -1079,6 +1354,9 @@ impl Viewer {
         }
         self.g_pending = false;
         self.notice = Some(match self.displayed_page() {
+            Some(page) if page.kind == PageKind::Video && action == ImageAction::CopyImage => {
+                "Copy image is not available for videos".into()
+            }
             Some(page) => {
                 let source = self.album.source(page);
                 let jpeg_xl = page
@@ -1101,9 +1379,9 @@ impl Viewer {
                 &[
                     ("h / l", "Move focus left / right"),
                     ("j / k", "Move focus down / up"),
-                    ("gg / G", "First / last image"),
+                    ("gg / G", "First / last file"),
                     ("Ctrl+D / Ctrl+U", "Move half a screen down / up"),
-                    ("Enter", "Open focused image in viewer"),
+                    ("Enter", "Open focused file in viewer"),
                     (
                         "p",
                         if preview {
@@ -1130,15 +1408,15 @@ impl Viewer {
             let mut selection = HelpSection::new(
                 "Selection",
                 &[
-                    ("Space", "Toggle focused image and set range anchor"),
+                    ("Space", "Toggle focused file and set range anchor"),
                     (
                         "Shift+Space",
                         "Add range from anchor to focus in display order; if anchor is absent or hidden, select focus",
                     ),
-                    ("Ctrl+A", "Add all shown images"),
+                    ("Ctrl+A", "Add all shown files"),
                     (
                         "Ctrl+Shift+A",
-                        "Clear all selections (including hidden images) and range anchor",
+                        "Clear all selections (including hidden files) and range anchor",
                     ),
                 ],
             );
@@ -1150,7 +1428,7 @@ impl Viewer {
                 &[
                     ("h / k", "Previous page or spread"),
                     ("j / l", "Next page or spread"),
-                    ("gg / G", "First / last image"),
+                    ("gg / G", "First / last file"),
                     ("Ctrl+O / Ctrl+I", "Older / newer jump"),
                     ("Enter", "Open thumbnail gallery"),
                 ],
@@ -1173,7 +1451,7 @@ impl Viewer {
             sections.push(HelpSection::new(
                 "Open and display",
                 &[
-                    ("o / O", "Open image or archive / open folder"),
+                    ("o / O", "Open image, video or archive / open folder"),
                     ("v", "Toggle spread"),
                     ("r", "Reverse reading direction"),
                     ("Tab", "Select the other page in a spread"),
@@ -1184,13 +1462,25 @@ impl Viewer {
                 ],
             ));
         }
+        if gallery.is_none() {
+            sections.push(HelpSection::new(
+                "Video playback",
+                &[
+                    ("Space", "Play / pause, or replay at the end"),
+                    ("Left / Right", "Seek back / forward 5 seconds"),
+                    ("Shift+Left / Right", "Seek back / forward 30 seconds"),
+                    ("Up / Down", "Raise / lower volume"),
+                    ("s", "Start slideshow with autoplay / stop and pause"),
+                ],
+            ));
+        }
         if gallery.is_none() || preview {
             let modifier = if cfg!(target_os = "macos") {
                 "Cmd"
             } else {
                 "Ctrl"
             };
-            let mut actions = HelpSection::new("Image actions", &[]);
+            let mut actions = HelpSection::new("File actions", &[]);
             actions.rows.extend([
                 (
                     format!("{modifier}+C").into(),
@@ -1198,7 +1488,7 @@ impl Viewer {
                 ),
                 (
                     format!("{modifier}+P").into(),
-                    "Copy local image path".into(),
+                    "Copy local file path".into(),
                 ),
                 (
                     format!("{modifier}+E").into(),
@@ -1231,11 +1521,18 @@ impl Viewer {
         } else if keys.is_empty() {
             moves.note = Some("No move destinations configured.");
         } else {
-            moves.rows.insert(0, (keys.into(), if gallery.is_some() {
-                "Move selected images, including hidden ones; confirm with Move images (Tab, Enter) or cancel (Esc)"
-            } else {
-                "Move the active image"
-            }.into()));
+            moves.rows.insert(
+                0,
+                (
+                    keys.into(),
+                    if gallery.is_some() {
+                        "Move selected images, including hidden ones; videos are skipped"
+                    } else {
+                        "Move the active image"
+                    }
+                    .into(),
+                ),
+            );
         }
         sections.push(moves);
         if gallery.is_some() {
@@ -1315,6 +1612,21 @@ impl Viewer {
         ctx: &Context,
         open_dialog: impl Fn(&mut Self, bool) -> io::Result<()>,
     ) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.close_video();
+            return;
+        }
+        let size = ctx.content_rect().size();
+        self.video
+            .set_bounds(vec2(size.x, (size.y - 26.).max(0.)), ctx.pixels_per_point());
+        self.sync_video();
+        if self.video_id.is_some() {
+            self.video.poll();
+            if let Some(warning) = self.video.take_warning() {
+                self.notice = Some(warning);
+            }
+        }
+
         let mut changed = false;
         while let Some(message) = self.desktop.poll() {
             self.notice = Some(message);
@@ -1343,8 +1655,17 @@ impl Viewer {
                     if let Some(action) = GalleryAction::from_event(event) {
                         self.gallery_key(action, ctx);
                     }
+                } else if let Some(action) =
+                    VideoAction::from_event(event, !self.help && self.video_id.is_some())
+                {
+                    self.video_key(action);
                 } else if let Some((action, repeat)) = Action::from_event(event) {
-                    changed |= self.key(action, repeat, ctx, &open_dialog);
+                    let changed_action = self.key(action, repeat, ctx, &open_dialog);
+                    if matches!(action, Action::Quit) {
+                        return;
+                    }
+                    changed |= changed_action;
+                    self.sync_video();
                 }
                 if !self.help {
                     self.help_scroll = HelpScroll::default();
@@ -1362,6 +1683,7 @@ impl Viewer {
         self.loader
             .update(ctx, &self.album, visible.clone(), self.config.preload);
         changed |= self.tick(ctx, visible);
+        self.sync_video();
         if changed {
             self.refresh_status(ctx);
         }
@@ -1434,9 +1756,12 @@ impl eframe::App for Viewer {
         self.step_logic(ctx, |viewer, folder| viewer.open(ctx, frame, folder));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.show_archive_prompt(ui.ctx());
         self.show_move_prompt(ui.ctx());
+        if self.video_id.is_some() {
+            self.video.present(frame);
+        }
         let rect = ui.max_rect();
         let bottom = (rect.bottom() - 26.).max(rect.top());
         let canvas = Rect::from_min_max(rect.min, pos2(rect.right(), bottom));
@@ -1460,11 +1785,17 @@ impl eframe::App for Viewer {
         painter.rect_filled(footer, 0., Color32::from_gray(29));
         let font = FontId::proportional(13.);
         let center_y = footer.center().y;
-        let status = painter.layout_no_wrap(
-            self.notice.as_deref().unwrap_or(&self.status).to_owned(),
-            font.clone(),
-            TEXT,
-        );
+        let status_text = if self.video_id.is_some() {
+            let mut text = self.video_status_text();
+            if let Some(notice) = &self.notice {
+                text.push_str("  ·  ");
+                text.push_str(notice);
+            }
+            text
+        } else {
+            self.notice.as_ref().unwrap_or(&self.status).clone()
+        };
+        let status = painter.layout_no_wrap(status_text, font.clone(), TEXT);
         let mut status_clip = footer;
         if !self.help && visible.len() == 2 {
             let right = match self.direction {
@@ -1531,6 +1862,135 @@ fn centered(painter: &Painter, rect: Rect, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_keys_are_scoped_to_viewer_and_seek_has_two_steps() {
+        use egui::{Event, Key, Modifiers};
+        let event = |key, modifiers, repeat| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        for (key, modifiers, expected) in [
+            (Key::Space, Modifiers::NONE, Some(VideoAction::Toggle)),
+            (Key::ArrowLeft, Modifiers::NONE, Some(VideoAction::Seek(-5))),
+            (Key::ArrowRight, Modifiers::NONE, Some(VideoAction::Seek(5))),
+            (
+                Key::ArrowLeft,
+                Modifiers::SHIFT,
+                Some(VideoAction::Seek(-30)),
+            ),
+            (
+                Key::ArrowRight,
+                Modifiers::SHIFT,
+                Some(VideoAction::Seek(30)),
+            ),
+            (Key::ArrowUp, Modifiers::NONE, Some(VideoAction::Volume(1))),
+            (
+                Key::ArrowDown,
+                Modifiers::NONE,
+                Some(VideoAction::Volume(-1)),
+            ),
+            (Key::ArrowUp, Modifiers::SHIFT, None),
+            (Key::ArrowLeft, Modifiers::CTRL, None),
+            (Key::H, Modifiers::NONE, None),
+            (Key::S, Modifiers::NONE, None),
+        ] {
+            let key_press = event(key, modifiers, false);
+            assert_eq!(VideoAction::from_event(&key_press, true), expected);
+            assert_eq!(VideoAction::from_event(&key_press, false), None);
+        }
+        let held_space = event(Key::Space, Modifiers::NONE, true);
+        assert_eq!(VideoAction::from_event(&held_space, true), None);
+        let space = event(Key::Space, Modifiers::NONE, false);
+        assert_eq!(
+            GalleryAction::from_event(&space),
+            Some(GalleryAction::ToggleSelection)
+        );
+    }
+
+    #[test]
+    fn slideshow_presents_a_short_clips_pending_frame_before_advance_or_replay() {
+        let mut slide = Slideshow {
+            deadline: None,
+            on_top: false,
+            held: false,
+        };
+        let now = Instant::now();
+        let delay = Duration::from_secs(3);
+        for (single, next) in [(false, SlideStep::Advance), (true, SlideStep::Replay)] {
+            let ended = &VideoStatus::Ended;
+            assert_eq!(
+                slide.step(now, delay, SlideContent::video(ended, || true), single),
+                SlideStep::Wait
+            );
+            assert_eq!(
+                slide.step(now, delay, SlideContent::video(ended, || false), single),
+                next
+            );
+        }
+    }
+
+    #[test]
+    fn slideshow_waits_for_eof_holds_and_delays_errors() {
+        let mut slide = Slideshow {
+            deadline: None,
+            on_top: false,
+            held: false,
+        };
+        let now = Instant::now();
+        let delay = Duration::from_secs(3);
+        let late = now + delay * 2;
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Waiting, false),
+            SlideStep::Wait
+        );
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Ended, false),
+            SlideStep::Advance
+        );
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Ended, true),
+            SlideStep::Replay
+        );
+        slide.held = true;
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Ended, false),
+            SlideStep::Wait
+        );
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Timed, false),
+            SlideStep::Wait
+        );
+        slide.held = false;
+        assert_eq!(
+            slide.step(now, delay, SlideContent::Timed, true),
+            SlideStep::Wait
+        );
+        assert_eq!(
+            slide.step(now, delay, SlideContent::Timed, false),
+            SlideStep::RepaintIn(delay)
+        );
+        assert_eq!(
+            slide.step(
+                now + delay - Duration::from_millis(1),
+                delay,
+                SlideContent::Timed,
+                false
+            ),
+            SlideStep::RepaintIn(Duration::from_millis(1))
+        );
+        assert_eq!(
+            slide.step(now + delay, delay, SlideContent::Timed, false),
+            SlideStep::Advance
+        );
+        assert_eq!(
+            slide.step(late, delay, SlideContent::Timed, false),
+            SlideStep::RepaintIn(delay)
+        );
+    }
 
     #[test]
     fn help_jump_blocks_momentum_until_fresh_scroll() {
@@ -1763,6 +2223,82 @@ mod tests {
         let gallery = viewer.gallery.as_ref().unwrap();
         assert!(gallery.view.query.is_empty());
         assert_eq!(gallery.current(4), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn video_move_shortcuts_never_move_a_video() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let video = folder.path().join("1.mp4");
+        std::fs::write(&video, b"video")?;
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        viewer.key(Action::Move('1'), false, &ctx, |_, _| unreachable!());
+        assert_eq!(viewer.notice.as_deref(), Some("Videos cannot be moved"));
+
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::SelectAll, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert!(viewer.move_prompt.is_none());
+        assert!(
+            viewer
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Skipped 1 video")
+        );
+        viewer.gallery_key(GalleryAction::Undo, &ctx);
+        assert_eq!(std::fs::read(&video)?, b"video");
+        assert!(!sorted.path().join("1.mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_mixed_batch_skips_videos_and_undo_restores_only_images() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let sorted = tempfile::tempdir()?;
+        let video = folder.path().join("1.mp4");
+        std::fs::write(&video, b"video")?;
+        for name in ["2.png", "3.png"] {
+            std::fs::write(folder.path().join(name), name.as_bytes())?;
+        }
+        let ctx = Context::default();
+        let mut config = Config::default();
+        config.move_keys.insert('1', sorted.path().to_owned());
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        let video_id = viewer.album.pages()[0].id;
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::SelectAll, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        let prompt = viewer.move_prompt.take().unwrap();
+        viewer.move_selection(prompt, &ctx);
+
+        assert_eq!(
+            viewer.gallery.as_ref().unwrap().selected_ids(),
+            &HashSet::from([video_id])
+        );
+        assert!(
+            viewer
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Skipped 1 video")
+        );
+        assert_eq!(std::fs::read(&video)?, b"video");
+        assert!(!sorted.path().join("1.mp4").exists());
+        for name in ["2.png", "3.png"] {
+            assert!(!folder.path().join(name).exists());
+            assert_eq!(std::fs::read(sorted.path().join(name))?, name.as_bytes());
+        }
+        viewer.gallery_key(GalleryAction::Undo, &ctx);
+        for name in ["2.png", "3.png"] {
+            assert_eq!(std::fs::read(folder.path().join(name))?, name.as_bytes());
+            assert!(!sorted.path().join(name).exists());
+        }
+        assert_eq!(std::fs::read(&video)?, b"video");
         Ok(())
     }
 
@@ -2000,6 +2536,7 @@ mod tests {
         viewer.slideshow = Some(Slideshow {
             deadline: Some(Instant::now() - Duration::from_secs(1)),
             on_top: false,
+            held: false,
         });
         step(
             &ctx,

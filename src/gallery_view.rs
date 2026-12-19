@@ -114,6 +114,7 @@ pub(crate) mod tests {
             .map(|(id, name)| Page {
                 id,
                 path: format!("dir/{name}").into(),
+                kind: crate::album::PageKind::Image,
             })
             .collect()
     }

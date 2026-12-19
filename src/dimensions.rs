@@ -12,7 +12,7 @@ use eframe::egui;
 use image::{ImageDecoder, ImageReader, metadata::Orientation};
 use jxl_oxide::integration::JxlDecoder;
 
-use crate::album::{Album, PageSource};
+use crate::album::{Album, PageKind, PageSource};
 
 /// Upper bound on queued requests; each frame replaces the queue.
 const MAX_QUEUED: usize = 512;
@@ -60,7 +60,10 @@ impl DimensionLoader {
         let pages = album.pages();
         let mut queue = VecDeque::new();
         let mut wanted = false;
-        for page in indices.filter_map(|index| pages.get(index)) {
+        for page in indices
+            .filter_map(|index| pages.get(index))
+            .filter(|page| page.kind == PageKind::Image)
+        {
             if state.in_flight == Some(page.id) {
                 wanted = true;
             } else if queue.len() < MAX_QUEUED && !state.done.contains_key(&page.id) {

@@ -10,6 +10,7 @@ use std::{
 
 use alhazen_core::{
     FfmpegConfig, Player, PlayerConfig, PlayerEvent, PlayerState, VideoFrame,
+    audio::AudioOutputConfig,
     backend::{Backend, NativeBackend},
     demux::{self, ContainerFormat, Demuxer, Metadata, Packet, StreamInfo, StreamKind},
     source::MediaSource,
@@ -140,6 +141,7 @@ struct Exchange {
     generation: Generation,
     selection: Option<Selection>,
     opened: Option<(u64, Result<Session, String>)>,
+    reopen: Option<(LocalVideoSource, bool)>,
     control: Control,
     settings: Settings,
     output: Output,
@@ -173,6 +175,7 @@ impl Exchange {
             seek: 0,
         };
         self.selection = Some(selection);
+        self.reopen = None;
         self.control = Control {
             playing: Some(playing),
             seek: None,
@@ -193,6 +196,21 @@ impl Exchange {
         if !keep_preview {
             self.output.frame = None;
         }
+    }
+
+    fn reopen_at(&mut self, source: LocalVideoSource, position: Duration, silent: bool) {
+        let duration = self.output.duration;
+        let frame = self.output.frame.take();
+        self.select(Selection::Open(source.path.to_path_buf()), self.playing);
+        self.reopen = Some((source, silent));
+        self.control.seek = Some(Seek::To(position.as_secs_f64()));
+        self.output = Output {
+            status: Some(VideoStatus::Loading),
+            position,
+            duration,
+            frame,
+            ..Default::default()
+        };
     }
 
     /// Returns whether consumers need a repaint, not just whether the clock has advanced.
@@ -562,6 +580,19 @@ fn run(
                     .is_some_and(|until| until <= Instant::now()),
             )
         };
+        if !read_timed_out
+            && let Ok(session) = session
+            && let Some((source, position, silent)) = session.recovery(generation, &control)
+        {
+            let mut state = mailbox.state.lock().unwrap();
+            if !state.shutdown && state.generation == generation && state.control.playing.is_none()
+            {
+                state.reopen_at(source, position, silent);
+                mailbox.notify(&mut state);
+                ctx.request_repaint();
+                continue;
+            }
+        }
         let (sample, delay) = match session {
             Ok(session) if !read_timed_out => session.tick(generation, settings, control),
             terminal => (
@@ -711,9 +742,11 @@ impl Drop for FileLease {
 struct Session {
     #[cfg(target_os = "linux")]
     audio: Option<RunningAudio>,
-    #[cfg(target_os = "linux")]
     audio_warning: Option<String>,
     player: Player,
+    source: Option<LocalVideoSource>,
+    silent_recovery: bool,
+    clock_progress: Option<(Duration, Instant)>,
     settings: Settings,
     duration: Option<Duration>,
     display_size: Option<[u32; 2]>,
@@ -724,23 +757,45 @@ struct Session {
 
 impl Session {
     fn open(lease: FileLease, bounds: (u32, u32)) -> Result<Self, String> {
-        let (demuxer, rotation) = open_video(lease)?;
-        Self::with_demuxer(demuxer, bounds, rotation)
+        let retained = {
+            let mut state = lease.mailbox.state.lock().unwrap();
+            if state.shutdown || state.generation.media != lease.media {
+                return Err("Video selection changed".into());
+            }
+            state.reopen.take()
+        };
+        let (source, silent) = match retained {
+            Some((mut source, silent)) => {
+                source.rewind().map_err(|error| error.to_string())?;
+                (source, silent)
+            }
+            None => (
+                LocalVideoSource::open(Arc::clone(&lease.path))
+                    .map_err(|error| error.to_string())?,
+                false,
+            ),
+        };
+        let (demuxer, rotation) = demux_video(source.clone(), lease)?;
+        let mut session = Self::with_demuxer(demuxer, bounds, rotation, silent)?;
+        session.source = Some(source);
+        Ok(session)
     }
 
     fn with_demuxer<F>(
         demuxer: TrackedDemuxer<F>,
         bounds: (u32, u32),
         rotation: Rotation,
+        silent: bool,
     ) -> Result<Self, String>
     where
         F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send + 'static,
     {
         #[cfg(target_os = "linux")]
-        let (audio, mut audio_warning) = if demuxer
-            .streams()
-            .iter()
-            .any(|stream| stream.kind == StreamKind::Audio)
+        let (audio, mut audio_warning) = if !silent
+            && demuxer
+                .streams()
+                .iter()
+                .any(|stream| stream.kind == StreamKind::Audio)
         {
             match LinuxAudio::open() {
                 Ok(audio) => (Some(audio), None),
@@ -753,7 +808,10 @@ impl Session {
             (None, None)
         };
         #[cfg(target_os = "linux")]
-        let demuxer = if audio.is_none() {
+        let silent_output = audio.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let silent_output = silent;
+        let demuxer = if silent_output {
             demuxer.without_audio_preroll()
         } else {
             demuxer
@@ -766,10 +824,15 @@ impl Session {
                 registry: (!crate::media_foundation::available())
                     .then(|| Arc::new(alhazen_core::backend::Registry::empty_with_native())),
                 #[cfg(target_os = "linux")]
-                audio_output: audio.as_ref().map_or(
-                    alhazen_core::audio::AudioOutputConfig::Disabled,
-                    LinuxAudio::output,
-                ),
+                audio_output: audio
+                    .as_ref()
+                    .map_or(AudioOutputConfig::Disabled, LinuxAudio::output),
+                #[cfg(not(target_os = "linux"))]
+                audio_output: if silent {
+                    AudioOutputConfig::Disabled
+                } else {
+                    AudioOutputConfig::default()
+                },
                 max_output_size: Some(decode_bounds(bounds, rotation)),
                 ffmpeg: FfmpegConfig {
                     enabled: false,
@@ -790,11 +853,18 @@ impl Session {
                     None
                 }
             });
+        #[cfg(not(target_os = "linux"))]
+        let mut audio_warning = None;
+        if silent {
+            audio_warning = Some("Audio clock stopped; continuing without sound".into());
+        }
         Ok(Self {
             #[cfg(target_os = "linux")]
             audio,
-            #[cfg(target_os = "linux")]
             audio_warning,
+            source: None,
+            silent_recovery: silent,
+            clock_progress: None,
             duration: player.duration(),
             display_size: player.video_size().map(|(width, height)| [width, height]),
             rotation,
@@ -806,6 +876,41 @@ impl Session {
             last_frame: None,
             last_status: None,
         })
+    }
+
+    fn recovery(
+        &mut self,
+        generation: Generation,
+        control: &Control,
+    ) -> Option<(LocalVideoSource, Duration, bool)> {
+        let source = self.source.as_ref()?;
+        let position = self.player.position();
+        if let Some(seek) = control.seek {
+            self.clock_progress = None;
+            if self.silent_recovery && generation.seek != 0 {
+                // An explicit seek or replay begins a new attempt with the original audio.
+                return Some((source.clone(), seek.target(position, self.duration), false));
+            }
+            return None;
+        }
+        if control.playing.is_some()
+            || self.player.state() != PlayerState::Playing
+            || !self.player.has_audio()
+        {
+            self.clock_progress = None;
+            return None;
+        }
+        let now = Instant::now();
+        let (last, since) = self.clock_progress.get_or_insert((position, now));
+        const CLOCK_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+        if position != *last {
+            (*last, *since) = (position, now);
+        } else if now.duration_since(*since) >= CLOCK_STALL_TIMEOUT
+            && self.duration.is_none_or(|duration| position < duration)
+        {
+            return Some((source.clone(), position, true));
+        }
+        None
     }
 
     fn decoded_video(&self) -> bool {
@@ -895,10 +1000,7 @@ impl Session {
             }
             _ => None,
         };
-        #[cfg(target_os = "linux")]
         let mut warning = self.audio_warning.take();
-        #[cfg(not(target_os = "linux"))]
-        let mut warning = None;
         for event in self.player.events().try_iter() {
             if let PlayerEvent::Warning(message) = event {
                 warning = Some(message);
@@ -1010,11 +1112,19 @@ impl MediaSource for LocalVideoSource {
 
 type OpenedVideo<F> = (TrackedDemuxer<F>, Rotation);
 
+#[cfg(test)]
 fn open_video(
     lease: FileLease,
 ) -> Result<OpenedVideo<impl Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send>, String> {
-    let mut source =
+    let source =
         LocalVideoSource::open(Arc::clone(&lease.path)).map_err(|error| error.to_string())?;
+    demux_video(source, lease)
+}
+
+fn demux_video(
+    mut source: LocalVideoSource,
+    lease: FileLease,
+) -> Result<OpenedVideo<impl Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send>, String> {
     let format = demux::probe(&mut source)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Unsupported video container".to_owned())?;
@@ -1091,7 +1201,6 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
         })
     }
 
-    #[cfg(target_os = "linux")]
     fn without_audio_preroll(mut self) -> Self {
         self.preroll_tracks = None;
         self.checking_start = false;
@@ -1471,7 +1580,7 @@ mod tests {
     ) -> Result<Session, String> {
         let demuxer =
             TrackedDemuxer::new(Box::new(video), || Ok(Box::<TestVideo>::default()), lease)?;
-        Session::with_demuxer(demuxer, bounds, Rotation::None)
+        Session::with_demuxer(demuxer, bounds, Rotation::None, false)
     }
 
     #[test]
@@ -1703,6 +1812,41 @@ mod tests {
         let first = tracked.without_audio_preroll().next_packet()?.unwrap();
         assert_eq!((first.stream, first.pts), (1, Duration::ZERO));
         assert_eq!(first.data, VP8_FRAME);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_recovery_reopens_the_original_file_even_if_its_path_was_replaced()
+    -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path: Arc<Path> = Arc::from(folder.path().join("clip.webm").as_path());
+        std::fs::write(&path, webm_with_track_times(0..0, 0..12))?;
+        let source = LocalVideoSource::open(Arc::clone(&path))?;
+        std::fs::rename(&path, folder.path().join("original.webm"))?;
+        std::fs::write(&path, b"replacement")?;
+        let mailbox = Arc::new(Mailbox::default());
+        let media = {
+            let mut state = mailbox.state.lock().unwrap();
+            state.reopen_at(source, Duration::from_millis(100), true);
+            state.generation.media
+        };
+        let session = Session::open(
+            FileLease {
+                mailbox,
+                media,
+                path,
+            },
+            (32, 32),
+        )
+        .map_err(anyhow::Error::msg)?;
+        session.player.seek(Duration::from_millis(100));
+        session.player.play();
+        wait_for(|| {
+            session
+                .player
+                .current_frame()
+                .is_some_and(|frame| frame.pts() >= Duration::from_millis(100))
+        });
         Ok(())
     }
 

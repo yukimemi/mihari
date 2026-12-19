@@ -104,6 +104,8 @@ Mihari opens local MP4 or QuickTime (`.mp4`, `.m4v`, `.mov`), Matroska or WebM (
 
 The slideshow starts videos automatically and waits for them to finish. `Space` pauses both the video and slideshow advance; press it again to resume. `s` stops the slideshow and pauses the current video. A single video loops during the slideshow. If a video cannot play, Mihari shows the error and waits the usual slide delay before advancing; a single failed video stays on its error without repeatedly reopening.
 
+If the audio stops advancing playback, Mihari shows a warning and resumes from the same position without sound. Seeking or replaying tries the original audio again.
+
 Container support does not guarantee codec support. Mihari uses its built-in decoders and platform decoders (Media Foundation on Windows and VideoToolbox on macOS). On Windows N without the Media Feature Pack, images and videos supported by the built-in decoders still work. Mihari decodes MP3 audio in supported video containers without external tools. On Linux, H.264 requires a compatible GPU and driver with VA-API or NVIDIA NVDEC decoding. If a codec or its decoder is unavailable, or the file is damaged, only that video is affected.
 
 On Linux, Mihari loads ALSA (`libasound.so.2`, packaged as `libasound2t64` or `libasound2` on Ubuntu/Debian) only when opening a video with an audio track. Without ALSA or an available audio device, the video plays without sound and image viewing works normally.

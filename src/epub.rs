@@ -1,7 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use roxmltree::{Document, Node, ParsingOptions};
@@ -23,6 +27,7 @@ const XLINK: &str = "http://www.w3.org/1999/xlink";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLENC: &str = "http://www.w3.org/2001/04/xmlenc#";
 const MAX_ENTRIES: usize = 20_000;
+const MAX_ZIP_METADATA: u64 = 16 * 1024 * 1024;
 const MAX_PAGES: usize = 10_000;
 const MAX_XML: u64 = 2 * 1024 * 1024;
 const XML_BUDGET: u64 = 32 * 1024 * 1024;
@@ -30,7 +35,85 @@ const MAX_PATH: usize = 4096;
 
 type Element<'a, 'input> = Node<'a, 'input>;
 
-pub(crate) fn open<R: Read + Seek>(mut reader: R) -> io::Result<(ZipArchive<R>, Vec<usize>)> {
+pub(crate) type IndexedArchive<R> = ZipArchive<ArchiveReader<R>>;
+
+pub(crate) struct ArchiveReader<R> {
+    inner: R,
+    index: Option<IndexLimit>,
+}
+
+struct IndexLimit {
+    active: Arc<AtomicBool>,
+    start: u64,
+    position: u64,
+    remaining: u64,
+}
+
+impl<R> ArchiveReader<R> {
+    pub(crate) fn unbounded(inner: R) -> Self {
+        Self { inner, index: None }
+    }
+
+    fn index_limit(index: &mut Option<IndexLimit>) -> Option<&mut IndexLimit> {
+        if index
+            .as_ref()
+            .is_some_and(|limit| !limit.active.load(Ordering::Relaxed))
+        {
+            *index = None;
+        }
+        index.as_mut()
+    }
+}
+
+fn metadata_limit_error() -> io::Error {
+    invalid("EPUB ZIP metadata exceeds the index read limit")
+}
+
+impl<R: Read> Read for ArchiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(index) = Self::index_limit(&mut self.index) else {
+            return self.inner.read(buf);
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if index.position < index.start || index.remaining == 0 {
+            return Err(metadata_limit_error());
+        }
+        let len = buf.len().min(index.remaining as usize);
+        let read = self.inner.read(&mut buf[..len])?;
+        index.remaining -= read as u64;
+        index.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for ArchiveReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let position = self.inner.seek(position)?;
+        if let Some(index) = Self::index_limit(&mut self.index) {
+            index.position = position;
+            if position < index.start {
+                return Err(metadata_limit_error());
+            }
+        }
+        Ok(position)
+    }
+}
+
+pub(crate) fn open<R: Read + Seek>(mut reader: R) -> io::Result<(IndexedArchive<R>, Vec<usize>)> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let active = Arc::new(AtomicBool::new(true));
+    // Restrict both ZIP readers to the metadata tail before either parses an end record.
+    let mut reader = ArchiveReader {
+        inner: reader,
+        index: Some(IndexLimit {
+            active: Arc::clone(&active),
+            start: end.saturating_sub(MAX_ZIP_METADATA),
+            position: end,
+            remaining: 2 * MAX_ZIP_METADATA,
+        }),
+    };
     let config = Config {
         archive_offset: ArchiveOffset::Known(0),
     };
@@ -40,6 +123,7 @@ pub(crate) fn open<R: Read + Seek>(mut reader: R) -> io::Result<(ZipArchive<R>, 
         return Err(invalid("too many ZIP entries"));
     }
     let mut zip = ZipArchive::with_config(config, reader)?;
+    active.store(false, Ordering::Relaxed);
     if zip.has_duplicate_names() || zip.len() != count {
         return Err(invalid(
             "duplicate ZIP names or inconsistent central directory",
@@ -363,8 +447,24 @@ fn xhtml_images(
             continue;
         }
         if child.has_tag_name((XHTML, "head")) && !head_seen {
-            // Only the body contributes pages. Head resources are not loaded or applied.
             head_seen = true;
+            html_attributes(child)?;
+            for metadata in child.children() {
+                match (metadata.tag_name().namespace(), metadata.tag_name().name()) {
+                    (Some(XHTML), "title")
+                        if !metadata.children().any(|node| node.is_element()) =>
+                    {
+                        html_attributes(metadata)?;
+                    }
+                    (Some(XHTML), "meta")
+                        if !metadata.has_children()
+                            && metadata.attribute("http-equiv").is_none() =>
+                    {
+                        html_attributes(metadata)?;
+                    }
+                    _ => empty_text(metadata)?,
+                }
+            }
         } else {
             empty_text(child)?;
         }
@@ -552,8 +652,7 @@ mod tests {
 
     fn xhtml(body: &str) -> String {
         format!(
-            r#"<html xmlns="{XHTML}"><head><title>Fixture</title>
-            <link rel="stylesheet" href="../styles/layout.css"/></head><body>{body}</body></html>"#
+            r#"<html xmlns="{XHTML}"><head><title>Fixture</title><meta charset="utf-8"/></head><body>{body}</body></html>"#
         )
     }
 
@@ -576,7 +675,9 @@ mod tests {
     }
 
     fn reject(bytes: Vec<u8>, expected: &str) {
-        let error = open(Cursor::new(bytes)).unwrap_err();
+        let Err(error) = open(Cursor::new(bytes)) else {
+            panic!("expected EPUB to fail to open: {expected}");
+        };
         assert!(error.to_string().contains(expected), "{error}");
     }
 
@@ -773,6 +874,79 @@ mod tests {
         );
         reject(fixture(&package(ITEM, ""), &[])?, "no image pages");
         reject(b"not a ZIP".to_vec(), "invalid Zip archive");
+        Ok(())
+    }
+
+    #[test]
+    fn epub_rejects_head_markup_that_can_change_content() -> anyhow::Result<()> {
+        let opf = package(ITEM, REF);
+        for (markup, expected) in [
+            (r#"<base href="../images/"/>"#, "unsupported markup: base"),
+            (
+                r#"<script src="../replace.js"/>"#,
+                "unsupported markup: script",
+            ),
+            (
+                r#"<link rel="stylesheet" href="../layout.css"/>"#,
+                "unsupported markup: link",
+            ),
+            (
+                r#"<style>img { display: none }</style>"#,
+                "unsupported markup: style",
+            ),
+            (
+                r#"<meta http-equiv="refresh" content="0; url=other.xhtml"/>"#,
+                "unsupported markup: meta",
+            ),
+        ] {
+            let wrapper = format!(
+                r#"<html xmlns="{XHTML}"><head>{markup}</head><body><img src="page.ppm"/></body></html>"#
+            );
+            reject(
+                fixture(
+                    &opf,
+                    &[
+                        (WRAPPER, wrapper.as_bytes()),
+                        ("OPS/pages/page.ppm", BLUE),
+                        ("OPS/images/page.ppm", RED),
+                    ],
+                )?,
+                expected,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn epub_rejects_large_zip_index_with_few_entries() -> anyhow::Result<()> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let suffix = "x".repeat(60_000);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..=(MAX_ZIP_METADATA / suffix.len() as u64) {
+            writer.start_file(format!("{i}{suffix}"), options)?;
+        }
+        reject(writer.finish()?.into_inner(), "ZIP metadata exceeds");
+        Ok(())
+    }
+
+    #[test]
+    fn epub_reads_pages_outside_the_zip_metadata_window() -> anyhow::Result<()> {
+        let wrapper = xhtml(r#"<img src="../page.ppm"/>"#);
+        let bytes = fixture(
+            &package(ITEM, REF),
+            &[(WRAPPER, wrapper.as_bytes()), ("OPS/page.ppm", RED)],
+        )?;
+        let mut writer = ZipWriter::new_append(Cursor::new(bytes))?;
+        writer.start_file(
+            "unused.bin",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )?;
+        io::copy(&mut io::repeat(0).take(MAX_ZIP_METADATA), &mut writer)?;
+        let (mut zip, pages) = open(writer.finish()?)?;
+        assert_eq!(pages.len(), 1);
+        let mut image = Vec::new();
+        zip.by_index(pages[0])?.read_to_end(&mut image)?;
+        assert_eq!(image, RED);
         Ok(())
     }
 

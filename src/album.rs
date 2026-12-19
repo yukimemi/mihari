@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use zip::{ZipArchive, read::ZipReadOptions};
 
+use crate::epub::{ArchiveReader, IndexedArchive};
+
 pub(crate) const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jxl", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "pbm", "pgm", "ppm",
     "pam", "pnm",
@@ -60,7 +62,7 @@ pub(crate) enum PageSource {
 pub(crate) struct Archive {
     path: PathBuf,
     stamp: crate::thumb_disk::MetadataIdentity,
-    zip: Mutex<ZipArchive<BufReader<File>>>,
+    zip: Mutex<IndexedArchive<BufReader<File>>>,
     epub_entries: Option<Vec<usize>>,
 }
 
@@ -182,7 +184,7 @@ impl Album {
                 .collect::<io::Result<_>>()?;
             (zip, pages, Some(entries))
         } else {
-            let zip = ZipArchive::new(reader)?;
+            let zip = ZipArchive::new(ArchiveReader::unbounded(reader))?;
             let pages = Self::comic_pages(&zip)?;
             (zip, pages, None)
         };
@@ -198,7 +200,7 @@ impl Album {
         })
     }
 
-    fn comic_pages(zip: &ZipArchive<BufReader<File>>) -> io::Result<Vec<Page>> {
+    fn comic_pages(zip: &IndexedArchive<BufReader<File>>) -> io::Result<Vec<Page>> {
         let mut pages = Vec::new();
         for index in 0..zip.len() {
             let entry = zip.by_index_data(index)?;

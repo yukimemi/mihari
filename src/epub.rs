@@ -286,8 +286,17 @@ impl<R: Read + Seek> Book<'_, R> {
                 strip_html_doctype(&mut source);
                 let doc = parse_xml(&source, &path)?;
                 let count = pages.len();
-                xhtml_images(&doc, |href| self.push_image(&resolve(&path, href)?, pages))
-                    .map_err(|e| invalid(format!("{path}: {e}")))?;
+                xhtml_resources(&doc, |resource| match resource {
+                    XhtmlResource::Image(href) => self.push_image(&resolve(&path, href)?, pages),
+                    XhtmlResource::Stylesheet(href) => {
+                        let css_path = resolve(&path, href)?;
+                        if !layout_reset_css(&self.read_xml(&css_path)?) {
+                            return Err(invalid(format!("unsupported stylesheet: {css_path}")));
+                        }
+                        Ok(())
+                    }
+                })
+                .map_err(|e| invalid(format!("{path}: {e}")))?;
                 if pages.len() == count {
                     return Err(invalid(format!("no images in {path}")));
                 }
@@ -434,9 +443,14 @@ fn attr<'a>(node: Element<'a, '_>, name: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing {name} on {}", node.tag_name().name())))
 }
 
-fn xhtml_images(
+enum XhtmlResource<'a> {
+    Image(&'a str),
+    Stylesheet(&'a str),
+}
+
+fn xhtml_resources(
     doc: &Document<'_>,
-    mut image: impl FnMut(&str) -> io::Result<()>,
+    mut resource: impl FnMut(XhtmlResource<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let html = root(doc, XHTML, "html")?;
     html_attributes(html)?;
@@ -462,6 +476,13 @@ fn xhtml_images(
                     {
                         html_attributes(metadata)?;
                     }
+                    (Some(XHTML), "link")
+                        if !metadata.has_children()
+                            && metadata.attribute("rel").is_some_and(stylesheet_rel) =>
+                    {
+                        html_attributes(metadata)?;
+                        resource(XhtmlResource::Stylesheet(attr(metadata, "href")?))?;
+                    }
                     _ => empty_text(metadata)?,
                 }
             }
@@ -478,9 +499,9 @@ fn xhtml_images(
                 if node.has_children() || node.attribute("srcset").is_some() {
                     return Err(invalid("unsupported XHTML img content"));
                 }
-                image(attr(node, "src")?)?;
+                resource(XhtmlResource::Image(attr(node, "src")?))?;
             }
-            (Some(SVG), "svg") => image(svg_image(node)?)?,
+            (Some(SVG), "svg") => resource(XhtmlResource::Image(svg_image(node)?))?,
             (
                 Some(XHTML),
                 "body" | "div" | "p" | "span" | "main" | "section" | "article" | "figure" | "br",
@@ -495,6 +516,50 @@ fn xhtml_images(
         }
     }
     Ok(())
+}
+
+// Accept only the zero-valued layout resets used by simple fixed-layout wrappers.
+fn layout_reset_css(css: &str) -> bool {
+    let mut css = css.trim_start_matches('\u{feff}').trim_ascii();
+    if let Some(rest) = css.strip_prefix(r#"@charset "UTF-8";"#) {
+        css = rest.trim_ascii();
+    }
+    while !css.is_empty() {
+        let Some((rule, rest)) = css.split_once('}') else {
+            return false;
+        };
+        let Some((selectors, declarations)) = rule.split_once('{') else {
+            return false;
+        };
+        if !selectors
+            .split(',')
+            .all(|selector| matches!(selector.trim_ascii(), "html" | "body" | "svg"))
+            || !declarations.split(';').all(|declaration| {
+                let declaration = declaration.trim_ascii();
+                declaration.is_empty()
+                    || declaration.split_once(':').is_some_and(|(name, value)| {
+                        matches!(name.trim_ascii(), "margin" | "padding" | "font-size")
+                            && value.trim_ascii() == "0"
+                    })
+            })
+        {
+            return false;
+        }
+        css = rest.trim_ascii();
+    }
+    true
+}
+
+fn stylesheet_rel(rel: &str) -> bool {
+    let mut stylesheet = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("stylesheet") {
+            stylesheet = true;
+        } else if !token.eq_ignore_ascii_case("alternate") {
+            return false;
+        }
+    }
+    stylesheet
 }
 
 fn html_attributes(node: Element<'_, '_>) -> io::Result<()> {
@@ -517,7 +582,7 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
             if child.children().any(|node| node.is_element()) {
                 return Err(invalid("unsupported SVG metadata"));
             }
-        } else {
+        } else if !svg_link_hotspot(child) {
             empty_text(child)?;
         }
     }
@@ -550,6 +615,39 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
         (Some(href), None) | (None, Some(href)) => Ok(href),
         (Some(href), Some(legacy)) if href == legacy => Ok(href),
         _ => Err(invalid("expected one unambiguous SVG image href")),
+    }
+}
+
+// Fixed-layout tables of contents use transparent hit areas over the raster.
+fn svg_link_hotspot(node: Element<'_, '_>) -> bool {
+    node.has_tag_name((SVG, "a"))
+        && node.attributes().all(|attr| match attr.namespace() {
+            None => matches!(attr.name(), "href" | "target"),
+            Some(XLINK) => attr.name() == "href",
+            _ => false,
+        })
+        && node.children().all(|rect| {
+            if !rect.is_element() {
+                return empty_text(rect).is_ok();
+            }
+            rect.has_tag_name((SVG, "rect"))
+                && rect.attribute("fill-opacity").is_some_and(svg_decimal_zero)
+                && rect.attributes().all(|attr| {
+                    attr.namespace().is_none()
+                        && matches!(attr.name(), "x" | "y" | "width" | "height" | "fill-opacity")
+                })
+                && rect.children().all(|child| empty_text(child).is_ok())
+        })
+}
+
+fn svg_decimal_zero(value: &str) -> bool {
+    let value = value.trim_ascii();
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let zeros = |digits: &str| digits.bytes().all(|digit| digit == b'0');
+    // A decimal point must be followed by digits in a CSS number.
+    match value.split_once('.') {
+        Some((whole, fraction)) => zeros(whole) && !fraction.is_empty() && zeros(fraction),
+        None => !value.is_empty() && zeros(value),
     }
 }
 
@@ -804,15 +902,23 @@ mod tests {
         let red = "OPS/images/z &% red.ppm";
         let broken = "OPS/images/broken.ppm";
         let wrapper = format!(
-            "<?xml version='1.0'?><!-- fixture --><!DOCTYPE html>{}",
-            xhtml(&format!(
-                r#"<div>
-            <img src="../images/z%20&amp;%25%20red.ppm"/>
-            <svg xmlns="{SVG}" xmlns:xlink="{XLINK}" viewBox="0 0 1 1">
-                <image width="1" height="1" xlink:href="../images/a.ppm"/>
-            </svg>
-        </div>"#
-            ))
+            r#"<?xml version='1.0'?><!-- fixture --><!DOCTYPE html>
+        <html xmlns="{XHTML}">
+            <head>
+                <link rel="stylesheet" type="text/css" href="../style/fixed-layout.css"/>
+                <link rel="alternate stylesheet" title="Large" href="../style/large.css"/>
+                <link rel="StyleSheet Alternate" title="Small" href="../style/small.css"/>
+            </head>
+            <body><div>
+                <img src="../images/z%20&amp;%25%20red.ppm"/>
+                <svg xmlns="{SVG}" xmlns:xlink="{XLINK}" viewBox="0 0 1 1">
+                    <image width="1" height="1" xlink:href="../images/a.ppm"/>
+                    <a xlink:href="other.xhtml" target="_top">
+                        <rect fill-opacity=" 0.0 " x="0" y="0" width="1" height="1"/>
+                    </a>
+                </svg>
+            </div></body>
+        </html>"#
         );
         let items = format!(
             r#"{ITEM}
@@ -838,6 +944,12 @@ mod tests {
                     (broken, b"not an image"),
                     (red, RED),
                     (WRAPPER, wrapper.as_bytes()),
+                    (
+                        "OPS/style/fixed-layout.css",
+                        br#"@charset "UTF-8"; html, body { margin: 0; padding: 0; font-size: 0; } svg { padding: 0; }"#,
+                    ),
+                    ("OPS/style/large.css", b""),
+                    ("OPS/style/small.css", b""),
                     (ENCRYPTION, encryption.as_bytes()),
                     ("OPS/fonts/unused.otf", b"obfuscated font"),
                 ],
@@ -921,6 +1033,22 @@ mod tests {
             ),
             ("<image href='cover.svg'/>", "unsupported raster"),
             ("<image href='missing.ppm'/>", "missing archive resource"),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0.5'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0.'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0' stroke='red'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><text>Chapter</text></a>",
+                "unsupported markup: a",
+            ),
         ] {
             let svg = format!(r#"<svg xmlns="{SVG}">{body}</svg>"#);
             reject(fixture(&opf, &[(path, svg.as_bytes())])?, expected);
@@ -1001,6 +1129,10 @@ mod tests {
             ),
             (xhtml(r#"<img src="../first.ppm"/><script/>"#), "script"),
             (
+                xhtml(r#"<img src="../first.ppm"/><link rel="stylesheet" href="layout.css"/>"#),
+                "unsupported markup: link",
+            ),
+            (
                 xhtml(r#"<div style="background: url(other.png)"><img src="../first.ppm"/></div>"#),
                 "styling",
             ),
@@ -1061,8 +1193,12 @@ mod tests {
                 "unsupported markup: script",
             ),
             (
-                r#"<link rel="stylesheet" href="../layout.css"/>"#,
+                r#"<link rel="preload stylesheet" href="../layout.css"/>"#,
                 "unsupported markup: link",
+            ),
+            (
+                r#"<link rel="stylesheet" href="../layout.css" onload="run()"/>"#,
+                "scripts are not supported",
             ),
             (
                 r#"<style>img { display: none }</style>"#,
@@ -1086,6 +1222,38 @@ mod tests {
                     ],
                 )?,
                 expected,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn epub_rejects_css_that_changes_page_content() -> anyhow::Result<()> {
+        let wrapper = format!(
+            r#"<html xmlns="{XHTML}">
+                <head><link rel="stylesheet" href="layout.css"/></head>
+                <body><svg xmlns="{SVG}">
+                    <image href="page.ppm"/>
+                    <a href="other.xhtml"><rect width="100" height="100" fill-opacity="0"/></a>
+                </svg></body>
+            </html>"#
+        );
+        for css in [
+            "svg a rect { fill-opacity: 1; }",
+            "svg { overflow: hidden; }",
+            "@import 'other.css';",
+            "body { margin: 0",
+        ] {
+            reject(
+                fixture(
+                    &package(ITEM, REF),
+                    &[
+                        (WRAPPER, wrapper.as_bytes()),
+                        ("OPS/pages/page.ppm", BLUE),
+                        ("OPS/pages/layout.css", css.as_bytes()),
+                    ],
+                )?,
+                "unsupported stylesheet",
             );
         }
         Ok(())

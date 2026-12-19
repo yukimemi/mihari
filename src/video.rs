@@ -1031,11 +1031,10 @@ fn open_video(lease: FileLease) -> Result<(impl Demuxer, Rotation), String> {
 struct TrackedDemuxer<F> {
     demuxer: Box<dyn Demuxer>,
     reopen: F,
-    verify_track: Option<u32>,
+    preroll_tracks: Option<(u32, u32)>,
     checking_start: bool,
-    found_video: bool,
     prefix: VecDeque<(Packet, Option<StreamInfo>)>,
-    replay_skip: usize,
+    replay_skip: Option<(u32, usize)>,
     audio_bytes: usize,
     seek_target: Option<Duration>,
     update: Option<StreamInfo>,
@@ -1050,18 +1049,28 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
             .iter()
             .find(|stream| stream.kind == StreamKind::Video)
             .ok_or_else(|| "No video track".to_owned())?;
-        let verify_track = streams
+        // Match alhazen's audio selection: preferred default track, otherwise the first.
+        let mut audio = streams
             .iter()
-            .any(|stream| stream.kind == StreamKind::Audio)
-            .then_some(video.id);
+            .filter(|stream| stream.kind == StreamKind::Audio);
+        let preroll_tracks = audio.next().map(|first| {
+            (
+                video.id,
+                if first.default {
+                    first
+                } else {
+                    audio.find(|s| s.default).unwrap_or(first)
+                }
+                .id,
+            )
+        });
         Ok(Self {
             demuxer,
             reopen,
-            verify_track,
-            checking_start: verify_track.is_some(),
-            found_video: false,
+            preroll_tracks,
+            checking_start: preroll_tracks.is_some(),
             prefix: VecDeque::new(),
-            replay_skip: 0,
+            replay_skip: None,
             audio_bytes: 0,
             seek_target: None,
             update: None,
@@ -1069,41 +1078,54 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
         })
     }
 
-    fn verify_start(&mut self, video_id: u32) -> alhazen_core::Result<()> {
+    fn verify_start(&mut self, video: u32, audio: u32) -> alhazen_core::Result<()> {
+        // Keep ordinary interleaving intact. If one stream has a long lead-in, feed
+        // a bounded prefix of the lagging stream, rewind, and skip just that prefix
+        // on replay. The audio decoder can then pad its original timestamps with
+        // silence before the bounded video queue would make the demuxer wait.
+        const PACKET_LIMIT: usize = 16;
+        const BYTE_LIMIT: usize = 1024 * 1024;
+        let mut found_video = false;
+        let mut found_audio = false;
         let mut bytes = 0usize;
-        let mut prefeed_video = false;
-        // Before the first decoded frame the audio clock is paused. If the lead-in exceeds
-        // our buffer, feed video packets first, then replay all audio from the same start.
-        // Keep the prefeed smaller than the player's packet queue (64 by default).
-        const PREFEED_LIMIT: usize = 16;
+        let mut prefeed = None;
         while self.lease.is_current() {
             let Some(packet) = self.demuxer.next_packet()? else {
-                if prefeed_video && !self.prefix.is_empty() {
-                    return self.replay_lead_in();
-                }
-                return if self.found_video {
-                    Ok(())
-                } else {
-                    Err(alhazen_core::Error::Decode(
+                if !found_video {
+                    return Err(alhazen_core::Error::Decode(
                         "No video frames could be decoded".into(),
-                    ))
+                    ));
+                }
+                return if let Some(stream) = prefeed {
+                    self.replay_lead_in(stream)
+                } else {
+                    Ok(())
                 };
             };
             let update = self.demuxer.take_stream_update();
-            if packet.stream == video_id {
-                self.found_video = true;
-                self.prefix.push_back((packet, update));
-                if !prefeed_video {
+            if packet.stream != video && packet.stream != audio {
+                continue;
+            }
+            found_video |= packet.stream == video;
+            found_audio |= packet.stream == audio;
+            if let Some(stream) = prefeed {
+                if packet.stream == stream {
+                    bytes = bytes.saturating_add(packet.data.len());
+                    self.prefix.push_back((packet, update));
+                    if self.prefix.len() == PACKET_LIMIT || bytes >= BYTE_LIMIT {
+                        return self.replay_lead_in(stream);
+                    }
+                }
+            } else {
+                bytes = bytes.saturating_add(packet.data.len());
+                if found_video && found_audio {
+                    self.prefix.push_back((packet, update));
                     return Ok(());
                 }
-                if self.prefix.len() == PREFEED_LIMIT {
-                    return self.replay_lead_in();
-                }
-            } else if !prefeed_video {
-                bytes = bytes.saturating_add(packet.data.len());
-                if self.prefix.len() == PREFEED_LIMIT || bytes > 1024 * 1024 {
+                if self.prefix.len() == PACKET_LIMIT || bytes > BYTE_LIMIT {
+                    prefeed = Some(if found_video { audio } else { video });
                     self.prefix.clear();
-                    prefeed_video = true;
+                    bytes = 0;
                 } else {
                     self.prefix.push_back((packet, update));
                 }
@@ -1114,21 +1136,21 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
         ))
     }
 
-    fn replay_lead_in(&mut self) -> alhazen_core::Result<()> {
+    fn replay_lead_in(&mut self, stream: u32) -> alhazen_core::Result<()> {
         let mut demuxer = (self.reopen)()?;
         if let Some(target) = self.seek_target {
             demuxer.seek(target)?;
         }
         self.demuxer = demuxer;
-        self.replay_skip = self.prefix.len();
+        self.replay_skip = Some((stream, self.prefix.len())).filter(|&(_, count)| count != 0);
         Ok(())
     }
 
     fn read_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
         if std::mem::take(&mut self.checking_start)
-            && let Some(video_id) = self.verify_track
+            && let Some((video, audio)) = self.preroll_tracks
         {
-            self.verify_start(video_id)?;
+            self.verify_start(video, audio)?;
         }
         if let Some((packet, update)) = self.prefix.pop_front() {
             self.update = update;
@@ -1137,14 +1159,18 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
             loop {
                 let packet = self.demuxer.next_packet()?;
                 self.update = self.demuxer.take_stream_update();
-                if self.replay_skip == 0
-                    || !packet
+                if let Some((stream, remaining)) = &mut self.replay_skip
+                    && packet
                         .as_ref()
-                        .is_some_and(|packet| Some(packet.stream) == self.verify_track)
+                        .is_some_and(|packet| packet.stream == *stream)
                 {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.replay_skip = None;
+                    }
+                } else {
                     return Ok(packet);
                 }
-                self.replay_skip -= 1;
             }
         }
     }
@@ -1168,8 +1194,8 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send> Demuxer for Track
         self.lease.set_read_deadline(None);
         if let Ok(Some(packet)) = &result
             && self
-                .verify_track
-                .is_some_and(|video| video != packet.stream)
+                .preroll_tracks
+                .is_some_and(|(_, audio)| audio == packet.stream)
         {
             self.audio_bytes += packet.data.len();
         }
@@ -1178,10 +1204,10 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send> Demuxer for Track
 
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
         self.prefix.clear();
-        self.replay_skip = 0;
+        self.replay_skip = None;
         self.audio_bytes = 0;
         self.seek_target = (!target.is_zero()).then_some(target);
-        self.checking_start = self.verify_track.is_some();
+        self.checking_start = self.preroll_tracks.is_some();
         self.lease
             .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
         let result = if target.is_zero() && self.checking_start {
@@ -1594,6 +1620,13 @@ mod tests {
     }
 
     fn webm_with_audio_lead_in(with_video: bool) -> Vec<u8> {
+        webm_with_track_times(0..512, 512..512 + i16::from(with_video))
+    }
+
+    fn webm_with_track_times(
+        mut audio: std::ops::Range<i16>,
+        mut video: std::ops::Range<i16>,
+    ) -> Vec<u8> {
         fn element(id: &[u8], payload: &[u8], out: &mut Vec<u8>) {
             out.extend_from_slice(id);
             if payload.len() < 127 {
@@ -1613,24 +1646,65 @@ mod tests {
             \xe1\x89\xb5\x84\x47\x3b\x80\x00\x9f\x81\x01";
         element(b"\x16\x54\xae\x6b", tracks, &mut segment);
         let mut cluster = b"\xe7\x81\x00".to_vec();
-        // Decodable 20 ms Opus silence; exceed the pipeline packet queue and the startup buffer.
-        for i in 0i16..512 {
-            let [hi, lo] = (i * 20).to_be_bytes();
-            element(
-                b"\xa3",
-                &[0x82, hi, lo, 0x80, 0xf8, 0xff, 0xfe],
-                &mut cluster,
-            );
-        }
-        if with_video {
-            let [hi, lo] = (512i16 * 20).to_be_bytes();
-            let mut block = vec![0x81, hi, lo, 0x80];
-            block.extend_from_slice(VP8_FRAME);
-            element(b"\xa3", &block, &mut cluster);
+        while !audio.is_empty() || !video.is_empty() {
+            if !audio.is_empty() && (video.is_empty() || audio.start <= video.start) {
+                let [hi, lo] = (audio.next().unwrap() * 20).to_be_bytes();
+                // Decodable 20 ms Opus silence.
+                element(
+                    b"\xa3",
+                    &[0x82, hi, lo, 0x80, 0xf8, 0xff, 0xfe],
+                    &mut cluster,
+                );
+            } else {
+                let [hi, lo] = (video.next().unwrap() * 20).to_be_bytes();
+                let mut block = vec![0x81, hi, lo, 0x80];
+                block.extend_from_slice(VP8_FRAME);
+                element(b"\xa3", &block, &mut cluster);
+            }
         }
         element(b"\x1f\x43\xb6\x75", &cluster, &mut segment);
         element(b"\x18\x53\x80\x67", &segment, &mut webm);
         webm
+    }
+
+    #[test]
+    fn delayed_audio_advances_the_video_clock_and_preserves_the_track() -> anyhow::Result<()> {
+        use alhazen_core::audio::{AudioOutputConfig, NullOutput};
+
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("late-audio.webm");
+        // 110 video packets precede audio, more than the video pipeline can queue.
+        std::fs::write(&path, webm_with_track_times(110..130, 0..130))?;
+        let lease = FileLease {
+            mailbox: Arc::new(Mailbox {
+                state: Mutex::new(Exchange {
+                    playing: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            media: 0,
+            path: Arc::from(path.as_path()),
+        };
+        let (demuxer, _) = open_video(lease).map_err(anyhow::Error::msg)?;
+        let device = NullOutput::new(48_000, 2);
+        let player = Player::open_with_demuxer(
+            Box::new(demuxer),
+            true,
+            PlayerConfig {
+                audio_output: AudioOutputConfig::Null(Arc::clone(&device)),
+                ..Default::default()
+            },
+        )?;
+        assert!(player.has_audio());
+        player.play();
+        wait_for(|| {
+            let _ = device.pull(960);
+            let _ = player.current_frame();
+            assert!(!matches!(player.state(), PlayerState::Error(_)));
+            player.position() >= Duration::from_millis(2400)
+        });
+        Ok(())
     }
 
     #[test]

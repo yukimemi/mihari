@@ -14,8 +14,8 @@ use eframe::egui::{
 
 use crate::{
     album::{
-        ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EPUB_EXTENSION, EXTENSIONS, Page, PageKind,
-        VIDEO_EXTENSIONS,
+        ARCHIVE_EXTENSIONS, Album, ArchiveDirection, EPUB_EXTENSION, EPUB_READ_ONLY, EXTENSIONS,
+        Page, PageKind, VIDEO_EXTENSIONS,
     },
     config::{Config, Direction},
     desktop::Desktop,
@@ -534,8 +534,8 @@ impl Viewer {
     }
 
     fn undo_move(&mut self, ctx: &Context) {
-        if self.album.is_archive() {
-            self.notice = Some("Archive albums are read-only".into());
+        if self.album.is_epub() {
+            self.notice = Some(EPUB_READ_ONLY.into());
             return;
         }
         let focus = self.gallery_focus();
@@ -717,8 +717,8 @@ impl Viewer {
             Action::Move(key) => {
                 if let Some(page) = self.album.pages().get(self.album.active()) {
                     let id = page.id;
-                    if self.album.is_archive() {
-                        self.notice = Some("Archive albums are read-only".into());
+                    if self.album.is_epub() {
+                        self.notice = Some(EPUB_READ_ONLY.into());
                     } else if page.kind == PageKind::Video {
                         self.notice = Some("Videos cannot be moved".into());
                     } else {
@@ -835,10 +835,12 @@ impl Viewer {
                 return;
             }
             GalleryAction::Move(key) => {
-                if self.album.is_archive() {
-                    self.notice = Some("Archive albums are read-only".into());
-                } else if gallery.selected_ids().is_empty() {
+                if gallery.selected_ids().is_empty() {
                     self.notice = Some("No files selected  ·  Space to select".to_owned());
+                } else if self.album.is_epub() {
+                    self.notice = Some(EPUB_READ_ONLY.into());
+                } else if self.album.is_archive() {
+                    self.notice = Some("ZIP archives are read-only".into());
                 } else if let Some(destination) = self.config.move_keys.get(&key) {
                     let mut ids = gallery.selected_ids().clone();
                     for page in self.album.video_pages() {
@@ -1526,7 +1528,11 @@ impl Viewer {
         let mut moves = HelpSection::new("Move and undo", &[("u", "Undo last move or batch")]);
         if self.album.is_archive() {
             moves.rows.clear();
-            moves.note = Some("Archives are read-only.");
+            moves.note = Some(if self.album.is_epub() {
+                "EPUB books are read-only."
+            } else {
+                "Archives are read-only."
+            });
         } else if keys.is_empty() {
             moves.note = Some("No move destinations configured.");
         } else {
@@ -2376,6 +2382,28 @@ mod tests {
         for name in ["1.png", "2.png", "3.png", "4.png", "5.png"] {
             assert!(folder.path().join(name).exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_archive_move_checks_selection_before_read_only() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("book.cbz");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        zip.start_file("page.png", zip::write::SimpleFileOptions::default())?;
+        drop(zip.finish()?);
+
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(&path, false)?, Config::default())?;
+        viewer.enter_gallery(&ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert_eq!(
+            viewer.notice.as_deref(),
+            Some("No files selected  ·  Space to select")
+        );
+        viewer.gallery_key(GalleryAction::ToggleSelection, &ctx);
+        viewer.gallery_key(GalleryAction::Move('1'), &ctx);
+        assert_eq!(viewer.notice.as_deref(), Some("ZIP archives are read-only"));
         Ok(())
     }
 

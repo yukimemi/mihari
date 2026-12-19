@@ -16,6 +16,7 @@ pub(crate) const EXTENSIONS: &[&str] = &[
 pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts"];
 pub(crate) const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz"];
 pub(crate) const EPUB_EXTENSION: &str = "epub";
+pub(crate) const EPUB_READ_ONLY: &str = "EPUB books are read-only";
 const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +277,12 @@ impl Album {
 
     pub(crate) fn is_archive(&self) -> bool {
         self.archive.is_some()
+    }
+
+    pub(crate) fn is_epub(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.epub_entries.is_some())
     }
 
     pub(crate) fn source(&self, page: &Page) -> PageSource {
@@ -626,10 +633,12 @@ impl Album {
 
     fn prepare_destination(&self, folder: &Path) -> io::Result<PathBuf> {
         if self.is_archive() {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "Archive albums are read-only",
-            ));
+            let message = if self.is_epub() {
+                EPUB_READ_ONLY
+            } else {
+                "ZIP archives are read-only"
+            };
+            return Err(io::Error::new(ErrorKind::PermissionDenied, message));
         }
         fs::create_dir_all(folder)?;
         folder.canonicalize()
@@ -655,10 +664,10 @@ impl Album {
     }
 
     pub(crate) fn undo_batch(&mut self) -> BatchResult {
-        if self.is_archive() {
+        if self.is_epub() {
             return BatchResult::failed(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "Archive albums are read-only",
+                EPUB_READ_ONLY,
             ));
         }
         let Some(mut batch) = self.history.pop() else {

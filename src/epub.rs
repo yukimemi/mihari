@@ -209,6 +209,13 @@ impl<R: Read + Seek> Book<'_, R> {
                 }
                 Ok(())
             }
+            "image/svg+xml" => {
+                let source = self.read_xml(&path)?;
+                let doc = parse_xml(&source, &path)?;
+                let href = svg_image(root(&doc, SVG, "svg")?)
+                    .map_err(|e| invalid(format!("{path}: {e}")))?;
+                self.push_image(&resolve(&path, href)?, pages)
+            }
             media_type if raster_media_type(media_type) => self.push_image(&path, pages),
             media_type => Err(invalid(format!(
                 "unsupported media type {media_type} in {path}"
@@ -356,20 +363,8 @@ fn xhtml_images(
             continue;
         }
         if child.has_tag_name((XHTML, "head")) && !head_seen {
+            // Only the body contributes pages. Head resources are not loaded or applied.
             head_seen = true;
-            html_attributes(child)?;
-            for metadata in child.children() {
-                if metadata.has_tag_name((XHTML, "title")) || metadata.has_tag_name((XHTML, "meta"))
-                {
-                    if metadata.children().any(|node| node.is_element())
-                        || metadata.attribute("http-equiv").is_some()
-                    {
-                        return Err(invalid("unsupported XHTML metadata"));
-                    }
-                } else {
-                    empty_text(metadata)?;
-                }
-            }
         } else {
             empty_text(child)?;
         }
@@ -557,7 +552,8 @@ mod tests {
 
     fn xhtml(body: &str) -> String {
         format!(
-            r#"<html xmlns="{XHTML}"><head><title>Fixture</title></head><body>{body}</body></html>"#
+            r#"<html xmlns="{XHTML}"><head><title>Fixture</title>
+            <link rel="stylesheet" href="../styles/layout.css"/></head><body>{body}</body></html>"#
         )
     }
 
@@ -663,10 +659,9 @@ mod tests {
         assert!(album.adjacent_archive(ArchiveDirection::Next)?.is_none());
 
         let destination = folder.path().join("sorted");
-        assert_eq!(
-            album.move_active(&destination).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        let error = album.move_active(&destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "EPUB books are read-only");
         assert_eq!(
             album
                 .move_selected(&HashSet::from([1, 2]), &destination)
@@ -687,6 +682,33 @@ mod tests {
         assert!(destination.join("local.ppm").is_file());
         assert!(local.undo_batch().error.is_none());
         assert!(folder.path().join("local.ppm").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn epub_standalone_svg_is_a_single_raster_page() -> anyhow::Result<()> {
+        let item = r#"<item id="svg" href="pages/cover.svg" media-type="image/svg+xml"/>"#;
+        let opf = package(item, r#"<itemref idref="svg"/>"#);
+        let path = "OPS/pages/cover.svg";
+        let raster = "OPS/images/front cover.ppm";
+        let svg =
+            format!(r#"<svg xmlns="{SVG}"><image href="../images/front%20cover.ppm"/></svg>"#);
+        let bytes = fixture(&opf, &[(path, svg.as_bytes()), (raster, RED)])?;
+        let (zip, pages) = open(Cursor::new(bytes))?;
+        assert_eq!(pages, [zip.index_for_name_raw(raster.as_bytes()).unwrap()]);
+
+        for (body, expected) in [
+            ("<rect/>", "missing image"),
+            (
+                "<image href='a.ppm'/><image href='b.ppm'/>",
+                "duplicate image",
+            ),
+            ("<image href='cover.svg'/>", "unsupported raster"),
+            ("<image href='missing.ppm'/>", "missing archive resource"),
+        ] {
+            let svg = format!(r#"<svg xmlns="{SVG}">{body}</svg>"#);
+            reject(fixture(&opf, &[(path, svg.as_bytes())])?, expected);
+        }
         Ok(())
     }
 

@@ -1578,6 +1578,7 @@ impl Viewer {
                         (true, false) => "Gallery shortcuts",
                         _ => "Viewer shortcuts",
                     });
+                    ui.weak(concat!("Mihari ", env!("CARGO_PKG_VERSION")));
                     ui.label("Scroll: j / k   ·   Top / bottom: g / G");
                     ui.label("Close help: ? / F1 / Esc");
                     ui.separator();

@@ -143,6 +143,8 @@ struct Exchange {
     settings: Settings,
     output: Output,
     read_deadline: Option<Instant>,
+    playing: bool,
+    pause_input: bool,
     held_files: Vec<HeldFile>,
     dirty: bool,
     shutdown: bool,
@@ -152,12 +154,14 @@ struct Exchange {
 struct Mailbox {
     state: Mutex<Exchange>,
     wake: Condvar,
+    input: Condvar,
 }
 
 impl Mailbox {
     fn notify(&self, state: &mut Exchange) {
         state.dirty = true;
         self.wake.notify_one();
+        self.input.notify_all();
     }
 }
 
@@ -174,12 +178,16 @@ impl Exchange {
         };
         self.output = Output::default();
         self.read_deadline = None;
+        self.playing = playing;
+        self.pause_input = false;
     }
 
     fn seek(&mut self, seek: Seek, play: bool, keep_preview: bool) {
         self.generation.seek += 1;
         self.control.seek = Some(self.control.seek.map_or(seek, |old| old.followed_by(seek)));
         self.control.playing = Some(play);
+        self.playing = play;
+        self.pause_input = false;
         self.output.status = None;
         if !keep_preview {
             self.output.frame = None;
@@ -314,6 +322,10 @@ impl Playback {
         } else if self.selected && !matches!(self.status, VideoStatus::Error(_)) {
             let mut state = self.mailbox.state.lock().unwrap();
             state.control.playing = Some(playing);
+            state.playing = playing;
+            if playing {
+                state.pause_input = false;
+            }
             self.mailbox.notify(&mut state);
         }
     }
@@ -562,7 +574,16 @@ fn run(
                 None,
             ),
         };
-        if mailbox.state.lock().unwrap().publish(generation, sample) {
+        let mut state = mailbox.state.lock().unwrap();
+        if state.generation == generation
+            && !state.playing
+            && state.control.seek.is_none()
+            && (generation.seek == 0 || sample.frame.is_some())
+            && matches!(sample.status, Some(VideoStatus::Paused))
+        {
+            state.pause_input = true;
+        }
+        if state.publish(generation, sample) {
             ctx.request_repaint();
         }
         again = delay;
@@ -631,6 +652,36 @@ impl FileLease {
     fn is_current(&self) -> bool {
         let state = self.mailbox.state.lock().unwrap();
         !state.shutdown && state.generation.media == self.media
+    }
+
+    fn wait_for_input(&self, pace: bool) -> alhazen_core::Result<()> {
+        let mailbox = &self.mailbox;
+        let current = |state: &Exchange| !state.shutdown && state.generation.media == self.media;
+        let state = mailbox.state.lock().unwrap();
+        // Give the playback worker opportunities to observe a decoded preview before the
+        // muxer feeds the backend's unbounded audio queue. This wait is not a disk read.
+        let state = if pace {
+            mailbox
+                .input
+                .wait_timeout_while(state, Duration::from_millis(16), |state| {
+                    current(state) && !state.playing && state.control.seek.is_none()
+                })
+                .unwrap()
+                .0
+        } else {
+            state
+        };
+        let state = mailbox
+            .input
+            .wait_while(state, |state| current(state) && state.pause_input)
+            .unwrap();
+        if current(&state) {
+            Ok(())
+        } else {
+            Err(alhazen_core::Error::Decode(
+                "Video selection changed".into(),
+            ))
+        }
     }
 
     fn set_read_deadline(&self, deadline: Option<Instant>) {
@@ -978,6 +1029,7 @@ struct TrackedDemuxer<F> {
     found_video: bool,
     prefix: VecDeque<(Packet, Option<StreamInfo>)>,
     replay_skip: usize,
+    audio_bytes: usize,
     seek_target: Option<Duration>,
     update: Option<StreamInfo>,
     // Drop after the demuxer closes the source, even if Player::drop detached its thread.
@@ -1003,6 +1055,7 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
             found_video: false,
             prefix: VecDeque::new(),
             replay_skip: 0,
+            audio_bytes: 0,
             seek_target: None,
             update: None,
             lease,
@@ -1096,16 +1149,30 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send> Demuxer for Track
     }
 
     fn next_packet(&mut self) -> alhazen_core::Result<Option<Packet>> {
+        const PAUSED_AUDIO_BURST: usize = 64 * 1024;
+        let pace = self.audio_bytes >= PAUSED_AUDIO_BURST;
+        if pace {
+            self.audio_bytes = 0;
+        }
+        self.lease.wait_for_input(pace)?;
         self.lease
             .set_read_deadline(Some(Instant::now() + LOAD_TIMEOUT));
         let result = self.read_packet();
         self.lease.set_read_deadline(None);
+        if let Ok(Some(packet)) = &result
+            && self
+                .verify_track
+                .is_some_and(|video| video != packet.stream)
+        {
+            self.audio_bytes += packet.data.len();
+        }
         result
     }
 
     fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
         self.prefix.clear();
         self.replay_skip = 0;
+        self.audio_bytes = 0;
         self.seek_target = (!target.is_zero()).then_some(target);
         self.checking_start = self.verify_track.is_some();
         self.lease
@@ -1396,6 +1463,38 @@ mod tests {
         );
         resume.send(())?;
         wait_for(|| !playback.holds_file(old));
+        Ok(())
+    }
+
+    #[test]
+    fn paused_input_resumes_for_seek_and_cancels_on_close() -> anyhow::Result<()> {
+        for close in [false, true] {
+            let mailbox = Arc::new(Mailbox::default());
+            mailbox.state.lock().unwrap().pause_input = true;
+            let lease = FileLease {
+                mailbox: Arc::clone(&mailbox),
+                media: 0,
+                path: Arc::from(Path::new("paused.mkv")),
+            };
+            let (done, result) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = done.send(lease.wait_for_input(false));
+            });
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            {
+                let mut state = mailbox.state.lock().unwrap();
+                if close {
+                    state.select(Selection::Close, false);
+                } else {
+                    state.seek(Seek::By(5.), false, false);
+                }
+                mailbox.notify(&mut state);
+            }
+            assert_eq!(result.recv_timeout(Duration::from_secs(2))?.is_err(), close);
+        }
         Ok(())
     }
 

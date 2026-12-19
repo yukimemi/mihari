@@ -1732,6 +1732,9 @@ mod tests {
             true,
             PlayerConfig {
                 audio_output: AudioOutputConfig::Null(Arc::clone(&device)),
+                registry: Some(Arc::new(
+                    alhazen_core::backend::Registry::empty_with_native(),
+                )),
                 ..Default::default()
             },
         )?;

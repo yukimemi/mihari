@@ -77,7 +77,7 @@ Gallery moves require an explicit selection, even for one image. The confirmatio
 
 Use `+` / `-` to change thumbnail size. The grid reflows with the window, keeps focus visible, and loads thumbnails in the background. The last size is saved separately from the configuration.
 
-Press `?` or `F1` for the shortcut panel for the current viewer, gallery, or preview. Scroll down/up with `j`/`k`, jump to the top/bottom with `g`/`G`, or dismiss it with `?`, `F1`, or `Esc`. Gallery move keys use `Alt` with configured lowercase letters or digits, and `Alt+Shift` with uppercase letters; `m` remains available as a move destination, while `h` is reserved for navigation.
+Press `?` or `F1` to see the installed Mihari version and shortcuts for the current viewer, gallery, or preview. Scroll down/up with `j`/`k`, jump to the top/bottom with `g`/`G`, or dismiss it with `?`, `F1`, or `Esc`. Gallery move keys use `Alt` with configured lowercase letters or digits, and `Alt+Shift` with uppercase letters; `m` remains available as a move destination, while `h` is reserved for navigation.
 
 The gallery prioritizes visible thumbnails, then nearby rows. Only a bounded number of background jobs run at once; scrolling or leaving the gallery discards obsolete requests. Thumbnails are cached by source and effective pixel size, including across launches. The disk cache is stored under the platform's user cache directory (`mihari`). Source size and modification time are used to detect changes; edits that preserve both cannot be detected. Reopen an archive if it is replaced while open.
 

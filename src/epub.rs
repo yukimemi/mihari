@@ -464,9 +464,7 @@ fn xhtml_images(
                     }
                     (Some(XHTML), "link")
                         if !metadata.has_children()
-                            && metadata.attribute("rel").is_some_and(|rel| {
-                                rel.trim_ascii().eq_ignore_ascii_case("stylesheet")
-                            }) =>
+                            && metadata.attribute("rel").is_some_and(stylesheet_rel) =>
                     {
                         // This viewer shows the raster without loading or applying CSS.
                         html_attributes(metadata)?;
@@ -505,6 +503,18 @@ fn xhtml_images(
         }
     }
     Ok(())
+}
+
+fn stylesheet_rel(rel: &str) -> bool {
+    let mut stylesheet = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("stylesheet") {
+            stylesheet = true;
+        } else if !token.eq_ignore_ascii_case("alternate") {
+            return false;
+        }
+    }
+    stylesheet
 }
 
 fn html_attributes(node: Element<'_, '_>) -> io::Result<()> {
@@ -578,7 +588,7 @@ fn svg_link_hotspot(node: Element<'_, '_>) -> bool {
             rect.has_tag_name((SVG, "rect"))
                 && rect
                     .attribute("fill-opacity")
-                    .and_then(|value| value.parse::<f64>().ok())
+                    .and_then(|value| value.trim_ascii().parse::<f64>().ok())
                     == Some(0.0)
                 && rect.attributes().all(|attr| {
                     attr.namespace().is_none()
@@ -841,13 +851,17 @@ mod tests {
         let wrapper = format!(
             r#"<?xml version='1.0'?><!-- fixture --><!DOCTYPE html>
         <html xmlns="{XHTML}">
-            <head><link rel="stylesheet" type="text/css" href="../style/fixed-layout.css"/></head>
+            <head>
+                <link rel="stylesheet" type="text/css" href="../style/fixed-layout.css"/>
+                <link rel="alternate stylesheet" title="Large" href="../style/large.css"/>
+                <link rel="StyleSheet Alternate" title="Small" href="../style/small.css"/>
+            </head>
             <body><div>
                 <img src="../images/z%20&amp;%25%20red.ppm"/>
                 <svg xmlns="{SVG}" xmlns:xlink="{XLINK}" viewBox="0 0 1 1">
                     <image width="1" height="1" xlink:href="../images/a.ppm"/>
                     <a xlink:href="other.xhtml" target="_top">
-                        <rect fill-opacity="0.0" x="0" y="0" width="1" height="1"/>
+                        <rect fill-opacity=" 0.0 " x="0" y="0" width="1" height="1"/>
                     </a>
                 </svg>
             </div></body>
@@ -1116,7 +1130,7 @@ mod tests {
                 "unsupported markup: script",
             ),
             (
-                r#"<link rel="preload" href="../layout.css"/>"#,
+                r#"<link rel="preload stylesheet" href="../layout.css"/>"#,
                 "unsupported markup: link",
             ),
             (

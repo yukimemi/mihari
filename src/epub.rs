@@ -537,6 +537,9 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
     }) {
         return Err(invalid("SVG styling and composition are not supported"));
     }
+    if !svg_shows_whole_image(svg, picture) {
+        return Err(invalid("SVG cropping or unsupported viewport geometry"));
+    }
     for child in picture.children() {
         empty_text(child)?;
     }
@@ -547,6 +550,118 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
         (Some(href), None) | (None, Some(href)) => Ok(href),
         (Some(href), Some(legacy)) if href == legacy => Ok(href),
         _ => Err(invalid("expected one unambiguous SVG image href")),
+    }
+}
+
+fn svg_shows_whole_image(svg: Element<'_, '_>, picture: Element<'_, '_>) -> bool {
+    if ["x", "y"].into_iter().any(|name| {
+        picture.attribute(name).is_some_and(|value| {
+            !matches!(
+                svg_length(value),
+                Some(Length::Units(0.0) | Length::Percent(0.0))
+            )
+        })
+    }) || [svg, picture].into_iter().any(|node| {
+        node.attribute("preserveAspectRatio").is_some_and(|value| {
+            let mut parts = value.split_ascii_whitespace();
+            match parts.next() {
+                Some("none") => parts.next().is_some(),
+                Some(
+                    "xMinYMin" | "xMidYMin" | "xMaxYMin" | "xMinYMid" | "xMidYMid" | "xMaxYMid"
+                    | "xMinYMax" | "xMidYMax" | "xMaxYMax",
+                ) => !matches!(parts.next(), None | Some("meet")) || parts.next().is_some(),
+                _ => true,
+            }
+        })
+    }) {
+        return false;
+    }
+
+    let view_box = if let Some(value) = svg.attribute("viewBox") {
+        if value.split(',').any(|part| part.trim().is_empty()) {
+            return false;
+        }
+        let mut numbers = value
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|part| !part.is_empty())
+            .map(str::parse::<f64>);
+        let (Some(Ok(0.0)), Some(Ok(0.0)), Some(Ok(w)), Some(Ok(h)), None) = (
+            numbers.next(),
+            numbers.next(),
+            numbers.next(),
+            numbers.next(),
+            numbers.next(),
+        ) else {
+            return false;
+        };
+        if !positive_finite(w) || !positive_finite(h) {
+            return false;
+        }
+        [Some(w), Some(h)]
+    } else {
+        [None, None]
+    };
+
+    let axes = ["width", "height"];
+    // A bare wrapper is a reference to the original image. Otherwise, both
+    // image dimensions must fit in the viewBox (or viewport).
+    if view_box[0].is_none()
+        && axes
+            .into_iter()
+            .all(|axis| svg.attribute(axis).is_none() && picture.attribute(axis).is_none())
+    {
+        return true;
+    }
+    axes.into_iter().zip(view_box).all(|(axis, view_extent)| {
+        let viewport = svg.attribute(axis);
+        let image = picture.attribute(axis);
+        let viewport_length = viewport.and_then(svg_length);
+        if viewport.is_some() && !viewport_length.is_some_and(Length::positive) {
+            return false;
+        }
+        match image.and_then(svg_length) {
+            Some(Length::Percent(size)) => positive_finite(size) && size <= 100.0,
+            Some(Length::Units(size)) => {
+                let available = view_extent.or(match viewport_length {
+                    Some(Length::Units(extent)) => Some(extent),
+                    _ => None,
+                });
+                positive_finite(size) && available.is_some_and(|extent| size <= extent)
+            }
+            None => false,
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Length {
+    Units(f64),
+    Percent(f64),
+}
+
+impl Length {
+    fn positive(self) -> bool {
+        match self {
+            Self::Units(size) | Self::Percent(size) => positive_finite(size),
+        }
+    }
+}
+
+fn positive_finite(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+fn svg_length(value: &str) -> Option<Length> {
+    let value = value.trim();
+    if let Some(percent) = value.strip_suffix('%') {
+        percent.parse().ok().map(Length::Percent)
+    } else {
+        value
+            .strip_suffix("px")
+            .unwrap_or(value)
+            .parse()
+            .ok()
+            .map(Length::Units)
     }
 }
 
@@ -810,6 +925,65 @@ mod tests {
             let svg = format!(r#"<svg xmlns="{SVG}">{body}</svg>"#);
             reject(fixture(&opf, &[(path, svg.as_bytes())])?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn epub_rejects_svg_crops_of_the_same_raster() -> anyhow::Result<()> {
+        let opf = package(ITEM, REF);
+        let path = "OPS/pages/two-pages.ppm";
+        let mut pixels = b"P6\n200 100\n255\n".to_vec();
+        let row = [[255, 0, 0]; 100]
+            .into_iter()
+            .chain([[0, 0, 255]; 100])
+            .flatten()
+            .collect::<Vec<_>>();
+        for _ in 0..100 {
+            pixels.extend_from_slice(&row);
+        }
+        for (viewport, image) in [
+            (
+                r#"width="100" height="100" viewBox="0 0 100 100""#,
+                r#"width="200" height="100""#,
+            ),
+            (
+                r#"width="100" height="100" viewBox="100 0 100 100""#,
+                r#"width="200" height="100""#,
+            ),
+            (r#"width="100" height="100""#, r#"width="200" height="100""#),
+            (
+                r#"viewBox="0 0 200 100""#,
+                r#"x="-100" width="200" height="100""#,
+            ),
+            (
+                r#"viewBox="0 0 200 100""#,
+                r#"width="100" height="100" preserveAspectRatio="xMidYMid slice""#,
+            ),
+            (
+                r#"width="100" height="100" viewBox="0 0 200 100" preserveAspectRatio="xMidYMid slice""#,
+                r#"width="100%" height="100%""#,
+            ),
+            (r#"viewBox="0 0 100 100""#, ""),
+        ] {
+            let wrapper = xhtml(&format!(
+                r#"<svg xmlns="{SVG}" {viewport}><image href="two-pages.ppm" {image}/></svg>"#
+            ));
+            reject(
+                fixture(&opf, &[(WRAPPER, wrapper.as_bytes()), (path, &pixels)])?,
+                "SVG cropping or unsupported viewport geometry",
+            );
+        }
+
+        let wrapper = xhtml(&format!(
+            r#"<svg xmlns="{SVG}" width="100%" height="100%" viewBox="0, 0, 200, 100" preserveAspectRatio="xMidYMid meet">
+                <image href="two-pages.ppm" width="200px" height="100%"/>
+            </svg>"#
+        ));
+        let (zip, pages) = open(Cursor::new(fixture(
+            &opf,
+            &[(WRAPPER, wrapper.as_bytes()), (path, &pixels)],
+        )?))?;
+        assert_eq!(pages, [zip.index_for_name_raw(path.as_bytes()).unwrap()]);
         Ok(())
     }
 

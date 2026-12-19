@@ -462,6 +462,16 @@ fn xhtml_images(
                     {
                         html_attributes(metadata)?;
                     }
+                    (Some(XHTML), "link")
+                        if !metadata.has_children()
+                            && metadata.attribute("rel").is_some_and(|rel| {
+                                rel.trim_ascii().eq_ignore_ascii_case("stylesheet")
+                            }) =>
+                    {
+                        // This viewer shows the raster without loading or applying CSS.
+                        html_attributes(metadata)?;
+                        attr(metadata, "href")?;
+                    }
                     _ => empty_text(metadata)?,
                 }
             }
@@ -517,7 +527,7 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
             if child.children().any(|node| node.is_element()) {
                 return Err(invalid("unsupported SVG metadata"));
             }
-        } else {
+        } else if !svg_link_hotspot(child) {
             empty_text(child)?;
         }
     }
@@ -551,6 +561,31 @@ fn svg_image<'a>(svg: Element<'a, '_>) -> io::Result<&'a str> {
         (Some(href), Some(legacy)) if href == legacy => Ok(href),
         _ => Err(invalid("expected one unambiguous SVG image href")),
     }
+}
+
+// Fixed-layout tables of contents use transparent hit areas over the raster.
+fn svg_link_hotspot(node: Element<'_, '_>) -> bool {
+    node.has_tag_name((SVG, "a"))
+        && node.attributes().all(|attr| match attr.namespace() {
+            None => matches!(attr.name(), "href" | "target"),
+            Some(XLINK) => attr.name() == "href",
+            _ => false,
+        })
+        && node.children().all(|rect| {
+            if !rect.is_element() {
+                return empty_text(rect).is_ok();
+            }
+            rect.has_tag_name((SVG, "rect"))
+                && rect
+                    .attribute("fill-opacity")
+                    .and_then(|value| value.parse::<f64>().ok())
+                    == Some(0.0)
+                && rect.attributes().all(|attr| {
+                    attr.namespace().is_none()
+                        && matches!(attr.name(), "x" | "y" | "width" | "height" | "fill-opacity")
+                })
+                && rect.children().all(|child| empty_text(child).is_ok())
+        })
 }
 
 fn svg_shows_whole_image(svg: Element<'_, '_>, picture: Element<'_, '_>) -> bool {
@@ -804,15 +839,19 @@ mod tests {
         let red = "OPS/images/z &% red.ppm";
         let broken = "OPS/images/broken.ppm";
         let wrapper = format!(
-            "<?xml version='1.0'?><!-- fixture --><!DOCTYPE html>{}",
-            xhtml(&format!(
-                r#"<div>
-            <img src="../images/z%20&amp;%25%20red.ppm"/>
-            <svg xmlns="{SVG}" xmlns:xlink="{XLINK}" viewBox="0 0 1 1">
-                <image width="1" height="1" xlink:href="../images/a.ppm"/>
-            </svg>
-        </div>"#
-            ))
+            r#"<?xml version='1.0'?><!-- fixture --><!DOCTYPE html>
+        <html xmlns="{XHTML}">
+            <head><link rel="stylesheet" type="text/css" href="../style/fixed-layout.css"/></head>
+            <body><div>
+                <img src="../images/z%20&amp;%25%20red.ppm"/>
+                <svg xmlns="{SVG}" xmlns:xlink="{XLINK}" viewBox="0 0 1 1">
+                    <image width="1" height="1" xlink:href="../images/a.ppm"/>
+                    <a xlink:href="other.xhtml" target="_top">
+                        <rect fill-opacity="0.0" x="0" y="0" width="1" height="1"/>
+                    </a>
+                </svg>
+            </div></body>
+        </html>"#
         );
         let items = format!(
             r#"{ITEM}
@@ -921,6 +960,18 @@ mod tests {
             ),
             ("<image href='cover.svg'/>", "unsupported raster"),
             ("<image href='missing.ppm'/>", "missing archive resource"),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0.5'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><rect fill-opacity='0' stroke='red'/></a>",
+                "unsupported markup: a",
+            ),
+            (
+                "<image href='page.ppm'/><a href='other.xhtml'><text>Chapter</text></a>",
+                "unsupported markup: a",
+            ),
         ] {
             let svg = format!(r#"<svg xmlns="{SVG}">{body}</svg>"#);
             reject(fixture(&opf, &[(path, svg.as_bytes())])?, expected);
@@ -1001,6 +1052,10 @@ mod tests {
             ),
             (xhtml(r#"<img src="../first.ppm"/><script/>"#), "script"),
             (
+                xhtml(r#"<img src="../first.ppm"/><link rel="stylesheet" href="layout.css"/>"#),
+                "unsupported markup: link",
+            ),
+            (
                 xhtml(r#"<div style="background: url(other.png)"><img src="../first.ppm"/></div>"#),
                 "styling",
             ),
@@ -1061,8 +1116,12 @@ mod tests {
                 "unsupported markup: script",
             ),
             (
-                r#"<link rel="stylesheet" href="../layout.css"/>"#,
+                r#"<link rel="preload" href="../layout.css"/>"#,
                 "unsupported markup: link",
+            ),
+            (
+                r#"<link rel="stylesheet" href="../layout.css" onload="run()"/>"#,
+                "scripts are not supported",
             ),
             (
                 r#"<style>img { display: none }</style>"#,

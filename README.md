@@ -36,7 +36,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 
 Open a DRM-free, image-only `.epub` the same way. Each book is a separate read-only album, with pages in the book's spine order. Mihari supports direct raster images, simple XHTML pages containing raster images, and SVG wrappers (standalone or inline) that reference a single raster image. Multiple independent images on a page are shown separately in document order. Image files must have a supported extension. Pages load on demand without extraction and work with spreads, the gallery and the slideshow. Moving, sorting into folders and undo are unavailable, and EPUB books do not participate in adjacent ZIP/CBZ navigation.
 
-EPUB support does not render reflowable text, CSS (including linked stylesheets), scripted pages, or SVG drawings, crops, and composites. Books with unsupported page content, DRM, or missing page resources fail to open rather than showing only some pages. A damaged raster image is reported at its page when loaded.
+Linked stylesheets are ignored, and transparent SVG links over page images are not clickable. Mihari does not render reflowable text, inline CSS, scripted pages, or SVG drawings, crops, and composites. Books with unsupported page content, DRM, or missing page images fail to open rather than showing only some pages. A damaged raster image is reported at its page when loaded.
 
 | Keys | Action |
 | --- | --- |

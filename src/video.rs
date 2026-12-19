@@ -728,11 +728,14 @@ impl Session {
         Self::with_demuxer(demuxer, bounds, rotation)
     }
 
-    fn with_demuxer(
-        demuxer: impl Demuxer + 'static,
+    fn with_demuxer<F>(
+        demuxer: TrackedDemuxer<F>,
         bounds: (u32, u32),
         rotation: Rotation,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, String>
+    where
+        F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send + 'static,
+    {
         #[cfg(target_os = "linux")]
         let (audio, mut audio_warning) = if demuxer
             .streams()
@@ -748,6 +751,12 @@ impl Session {
             }
         } else {
             (None, None)
+        };
+        #[cfg(target_os = "linux")]
+        let demuxer = if audio.is_none() {
+            demuxer.without_audio_preroll()
+        } else {
+            demuxer
         };
         let player = Player::open_with_demuxer(
             Box::new(demuxer),
@@ -999,7 +1008,11 @@ impl MediaSource for LocalVideoSource {
     }
 }
 
-fn open_video(lease: FileLease) -> Result<(impl Demuxer, Rotation), String> {
+type OpenedVideo<F> = (TrackedDemuxer<F>, Rotation);
+
+fn open_video(
+    lease: FileLease,
+) -> Result<OpenedVideo<impl Fn() -> alhazen_core::Result<Box<dyn Demuxer>> + Send>, String> {
     let mut source =
         LocalVideoSource::open(Arc::clone(&lease.path)).map_err(|error| error.to_string())?;
     let format = demux::probe(&mut source)
@@ -1076,6 +1089,13 @@ impl<F: Fn() -> alhazen_core::Result<Box<dyn Demuxer>>> TrackedDemuxer<F> {
             update: None,
             lease,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn without_audio_preroll(mut self) -> Self {
+        self.preroll_tracks = None;
+        self.checking_start = false;
+        self
     }
 
     fn verify_start(&mut self, video: u32, audio: u32) -> alhazen_core::Result<()> {
@@ -1665,6 +1685,25 @@ mod tests {
         element(b"\x1f\x43\xb6\x75", &cluster, &mut segment);
         element(b"\x18\x53\x80\x67", &segment, &mut webm);
         webm
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_playback_reads_first_picture_without_scanning_for_delayed_audio() -> anyhow::Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("silent.webm");
+        std::fs::write(&path, webm_with_track_times(110..130, 0..130))?;
+        let (tracked, _) = open_video(FileLease {
+            mailbox: Arc::default(),
+            media: 0,
+            path: Arc::from(path.as_path()),
+        })
+        .map_err(anyhow::Error::msg)?;
+        let first = tracked.without_audio_preroll().next_packet()?.unwrap();
+        assert_eq!((first.stream, first.pts), (1, Duration::ZERO));
+        assert_eq!(first.data, VP8_FRAME);
+        Ok(())
     }
 
     #[test]

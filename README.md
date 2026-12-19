@@ -18,6 +18,7 @@ To install from source, prepare the build dependencies before running `cargo ins
 cargo install mihari --locked
 mihari 'D:\Pictures\Manga'
 mihari 'D:\Pictures\Manga\Volume 1.cbz'
+mihari 'D:\Pictures\Manga\Volume 1.epub'
 mihari 'D:\Videos\Clip.mp4'
 mihari --recurse 'D:\Pictures'
 mihari
@@ -33,6 +34,10 @@ Open a `.zip` or `.cbz` directly or with `o`. Each archive is a separate read-on
 
 Press `j` or `l` again on the last page or spread to ask before opening the next ZIP/CBZ in the same folder, or press `h` or `k` again on the first page or spread to ask before opening the previous one, in natural filename order. Choose **Open next file** / **Open previous file** or press `Enter` after the prompt appears to start on page 1. Holding `Enter` does not confirm. Choose **Cancel** or press `Esc` to stay. No prompt is shown if there is no adjacent archive, and the slideshow still loops within the current archive.
 
+Open a DRM-free, image-only `.epub` the same way. Each book is a separate read-only album, with pages in the book's spine order. Mihari supports direct raster images and simple XHTML pages containing raster images, including a single raster image referenced from an inline SVG. Multiple independent images on a page are shown separately in document order. Image files must have a supported extension. Pages load on demand without extraction and work with spreads, the gallery and the slideshow. Moving, sorting into folders and undo are unavailable, and EPUB books do not participate in adjacent ZIP/CBZ navigation.
+
+EPUB support does not render reflowable text, CSS, scripted pages or SVG drawings and composites. Books that require those features, DRM, or missing resources fail to open rather than showing only some pages. A damaged raster image is reported at its page when loaded.
+
 | Keys | Action |
 | --- | --- |
 | `h` / `k`, `j` / `l` | Previous, next |
@@ -40,7 +45,7 @@ Press `j` or `l` again on the last page or spread to ask before opening the next
 | `Ctrl-f` / `Ctrl-b`, `Ctrl-d` / `Ctrl-u` | Forward / back by full or half page jump |
 | `Ctrl-o` / `Ctrl-i` | Older / newer jump in the current album |
 | `Enter` | Open thumbnail gallery |
-| `o`, `O` | Open an image, video, or ZIP/CBZ archive; open a folder |
+| `o`, `O` | Open an image, video, ZIP/CBZ archive, or image EPUB; open a folder |
 | `v`, `r` | Toggle spreads, reverse reading direction |
 | `[`, `]` | Shift the current spread back or forward by one page |
 | `Tab` | Select the other page in a spread (the footer shows the selected side) |

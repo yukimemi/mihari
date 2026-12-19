@@ -2621,6 +2621,7 @@ dependencies = [
  "renamore",
  "reqwest",
  "rfd",
+ "roxmltree",
  "self_update 1.4.0",
  "serde",
  "tempfile",

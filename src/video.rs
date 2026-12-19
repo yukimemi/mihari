@@ -121,6 +121,7 @@ struct Pixels {
 #[derive(Default)]
 struct Output {
     status: Option<VideoStatus>,
+    pause_input: bool,
     position: Duration,
     duration: Option<Duration>,
     frame: Option<Pixels>,
@@ -578,8 +579,7 @@ fn run(
         if state.generation == generation
             && !state.playing
             && state.control.seek.is_none()
-            && (generation.seek == 0 || sample.frame.is_some())
-            && matches!(sample.status, Some(VideoStatus::Paused))
+            && sample.pause_input
         {
             state.pause_input = true;
         }
@@ -909,6 +909,8 @@ impl Session {
             VideoStatus::Paused => Some(Duration::from_millis(100)),
             _ => None,
         };
+        let pause_input =
+            status == VideoStatus::Paused && (generation.seek == 0 || frame.is_some());
         let status = if self
             .last_status
             .as_ref()
@@ -923,6 +925,7 @@ impl Session {
         (
             Output {
                 status,
+                pause_input,
                 position: self.player.position(),
                 duration: self.duration,
                 frame,
@@ -1854,6 +1857,56 @@ mod tests {
             playback.poll();
             matches!(playback.status(), VideoStatus::Playing | VideoStatus::Ended)
         });
+        Ok(())
+    }
+
+    #[test]
+    fn late_paused_seek_frame_stops_demux_without_a_second_status_update() -> anyhow::Result<()> {
+        let (started, blocked) = mpsc::channel();
+        let (resume, stop_waiting) = mpsc::channel();
+        let gate = Mutex::new(Some((started, stop_waiting)));
+        let mut playback = Playback::spawn(egui::Context::default(), move |lease, bounds| {
+            test_session(
+                lease,
+                TestVideo {
+                    seek_gate: gate.lock().unwrap().take(),
+                    tail: Some(Duration::from_secs(60)),
+                    ..Default::default()
+                },
+                bounds,
+            )
+        })?;
+        playback.open(Path::new("paused.webm"), false);
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Paused && playback.has_pending_frame()
+        });
+
+        playback.seek(Seek::To(0.0), false);
+        blocked.recv_timeout(Duration::from_secs(4))?;
+        wait_for(|| {
+            playback.poll();
+            playback.status() == &VideoStatus::Paused
+        });
+        {
+            let state = playback.mailbox.state.lock().unwrap();
+            assert!(state.output.frame.is_none() && !state.pause_input);
+        }
+        resume.send(())?;
+        wait_for(|| {
+            let state = playback.mailbox.state.lock().unwrap();
+            state.output.frame.is_some() && state.pause_input
+        });
+        assert!(
+            playback
+                .mailbox
+                .state
+                .lock()
+                .unwrap()
+                .output
+                .status
+                .is_none()
+        );
         Ok(())
     }
 

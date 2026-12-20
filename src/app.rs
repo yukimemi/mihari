@@ -299,7 +299,11 @@ impl Viewer {
 
     pub(crate) fn open_youtube(&mut self, ctx: &Context, link: Option<YouTubeLink>) {
         self.stop_slideshow(ctx);
-        self.close_video();
+        if link.is_some() {
+            self.close_video();
+        } else if self.video_playing {
+            self.play_video(false);
+        }
         self.g_pending = false;
         self.youtube = Some(YouTube::new(link));
         ctx.send_viewport_cmd(ViewportCommand::Title("Mihari — YouTube".to_owned()));
@@ -1800,6 +1804,8 @@ impl eframe::App for Viewer {
                 self.youtube = None;
                 self.refresh_status(ui.ctx());
                 ui.ctx().request_repaint();
+            } else if youtube.has_link() {
+                self.close_video();
             }
             return;
         }

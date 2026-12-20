@@ -75,11 +75,12 @@ fn main() -> Result<ExitCode> {
     let youtube = args
         .path
         .as_deref()
-        .and_then(std::path::Path::to_str)
-        .filter(|text| {
-            text.split_once("://").is_some_and(|(scheme, _)| {
-                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-            })
+        .and_then(|path| {
+            let text = path.to_str()?;
+            let (scheme, _) = text.split_once("://")?;
+            ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+                && !path.exists())
+            .then_some(text)
         })
         .map(YouTubeLink::parse)
         .transpose()?;

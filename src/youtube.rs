@@ -94,6 +94,10 @@ impl YouTube {
         }
     }
 
+    pub(crate) fn has_link(&self) -> bool {
+        self.link.is_some()
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
         let mut open = false;
         ui.add_space(6.);

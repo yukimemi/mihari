@@ -33,7 +33,7 @@ tempfile = "3.27"
 teravars = { version = "0.13.0", features = ["merge"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "sync"] }
 toml = "1.2.3"
-url = "2.5.8"
+url = "2.5.9"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

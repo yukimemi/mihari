@@ -180,6 +180,8 @@ mod native {
 
     pub(super) struct Player {
         view: WebView,
+        #[cfg(windows)]
+        host: windows_host::HostWindow,
         _context: WebContext,
         _page: PlayerPage,
         placement: Option<(egui::Rect, f32)>,
@@ -194,6 +196,7 @@ mod native {
         ) -> Result<Self> {
             #[cfg(target_os = "linux")]
             {
+                use gtk::prelude::Cast as _;
                 use wry::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
                 anyhow::ensure!(
@@ -204,6 +207,11 @@ mod native {
                     "In-window playback on Linux requires X11"
                 );
                 gtk::init().map_err(|error| anyhow!("Initializing GTK: {error}"))?;
+                anyhow::ensure!(
+                    gtk::gdk::Display::default()
+                        .is_some_and(|display| display.is::<gdkx11::X11Display>()),
+                    "In-window playback requires GTK to use X11 as well as the viewer"
+                );
             }
             #[cfg(windows)]
             let directory = Some(
@@ -219,7 +227,6 @@ mod native {
             let home = page.url.clone();
             let embed = url.to_owned();
             let builder = WebViewBuilder::new_with_web_context(&mut context)
-                .with_bounds(bounds(area, pixels))
                 .with_focused(false)
                 .with_autoplay(false)
                 .with_general_autofill_enabled(false)
@@ -230,17 +237,29 @@ mod native {
                 .with_download_started_handler(|_, _| false)
                 .with_url(&page.url);
             #[cfg(windows)]
-            let builder = {
+            let (view, host) = {
                 use wry::WebViewBuilderExtWindows as _;
-                builder
+
+                // Wry can leave its HWND behind if WebView2 fails to initialize.
+                // A private parent owns that HWND even before Wry returns a WebView.
+                let host = windows_host::HostWindow::new(frame, bounds(area, pixels))?;
+                let view = builder
                     .with_browser_accelerator_keys(false)
                     .with_default_context_menus(false)
+                    .build(&host)
+                    .map_err(|error| anyhow!("{error}"))?;
+                host.set_visible(true);
+                (view, host)
             };
+            #[cfg(not(windows))]
             let view = builder
+                .with_bounds(bounds(area, pixels))
                 .build_as_child(frame)
                 .map_err(|error| anyhow!("{error}"))?;
             Ok(Self {
                 view,
+                #[cfg(windows)]
+                host,
                 _context: context,
                 _page: page,
                 placement: Some((area, pixels)),
@@ -264,18 +283,116 @@ mod native {
             }
             if self.placement != placement {
                 if let Some((area, pixels)) = placement {
+                    let bounds = bounds(area, pixels);
+                    #[cfg(windows)]
+                    self.host.set_bounds(bounds)?;
+                    #[cfg(not(windows))]
                     self.view
-                        .set_bounds(bounds(area, pixels))
+                        .set_bounds(bounds)
                         .map_err(|error| anyhow!("{error}"))?;
                 }
                 if self.placement.is_some() != placement.is_some() {
                     self.view
                         .set_visible(placement.is_some())
                         .map_err(|error| anyhow!("{error}"))?;
+                    #[cfg(windows)]
+                    self.host.set_visible(placement.is_some());
                 }
                 self.placement = placement;
             }
             Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_host {
+        use std::{io, num::NonZeroIsize, ptr::null_mut};
+
+        use anyhow::{Context as _, Result, bail};
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN,
+            },
+        };
+        use wry::raw_window_handle::{
+            HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+        };
+
+        pub(super) struct HostWindow(NonZeroIsize);
+
+        impl HostWindow {
+            pub(super) fn new(parent: &impl HasWindowHandle, bounds: wry::Rect) -> Result<Self> {
+                let RawWindowHandle::Win32(parent) = parent.window_handle()?.as_raw() else {
+                    bail!("In-window playback requires a Win32 window");
+                };
+                let (x, y) = bounds.position.to_physical::<i32>(1.).into();
+                let (width, height) = bounds.size.to_physical::<i32>(1.).into();
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        windows_sys::core::w!("STATIC"),
+                        std::ptr::null(),
+                        WS_CHILD | WS_CLIPCHILDREN,
+                        x,
+                        y,
+                        width,
+                        height,
+                        parent.hwnd.get() as HWND,
+                        null_mut(),
+                        null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                NonZeroIsize::new(hwnd as isize)
+                    .map(Self)
+                    .ok_or_else(io::Error::last_os_error)
+                    .context("Creating the WebView host window")
+            }
+
+            pub(super) fn set_bounds(&self, bounds: wry::Rect) -> Result<()> {
+                let (x, y) = bounds.position.to_physical::<i32>(1.).into();
+                let (width, height) = bounds.size.to_physical::<i32>(1.).into();
+                let ok = unsafe {
+                    SetWindowPos(
+                        self.0.get() as HWND,
+                        null_mut(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error())
+                        .context("Resizing the WebView host window");
+                }
+                Ok(())
+            }
+
+            pub(super) fn set_visible(&self, visible: bool) {
+                unsafe {
+                    ShowWindow(
+                        self.0.get() as HWND,
+                        if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                    );
+                }
+            }
+        }
+
+        impl HasWindowHandle for HostWindow {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                // The returned handle is borrowed from the host that destroys it on drop.
+                Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(self.0).into()) })
+            }
+        }
+
+        impl Drop for HostWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0.get() as HWND) };
+            }
         }
     }
 

@@ -1800,11 +1800,18 @@ impl eframe::App for Viewer {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(youtube) = &mut self.youtube {
-            if youtube.show(ui, frame) {
+            let mut on_top = self.manual_top;
+            let close = youtube.show(ui, frame, &mut on_top);
+            let has_player = youtube.has_player();
+            if on_top != self.manual_top {
+                self.manual_top = on_top;
+                self.apply_top(ui.ctx());
+            }
+            if close {
                 self.youtube = None;
                 self.refresh_status(ui.ctx());
                 ui.ctx().request_repaint();
-            } else if youtube.has_player() {
+            } else if has_player {
                 self.close_video();
             }
             return;

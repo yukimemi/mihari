@@ -127,6 +127,8 @@ You can open a single video, a playlist, or a video within a playlist. Use the c
 
 Windows uses Microsoft Edge WebView2 Runtime and macOS uses the built-in WKWebView. The standard Linux binary does not require WebKitGTK. For in-window playback on Linux, install the WebKitGTK 4.1 development packages (for example, `libwebkit2gtk-4.1-dev` on Ubuntu/Debian), build with `cargo install mihari --locked --features linux-webview`, and run Mihari in an X11 session. On other Linux builds or on native Wayland, use **Open in browser**.
 
+Press `t` when the viewer has keyboard focus, or use **Always on top** next to the player. The setting is shared with the local viewer.
+
 ## Updates
 
 By default, opening the viewer checks for updates in the background. After a successful check, Mihari waits 24 hours before checking again. If a newer release has a matching prebuilt binary, Mihari installs it without prompting. The viewer stays open and uses the new version on the next launch. Set `auto_update = false` in your configuration to disable this behavior.

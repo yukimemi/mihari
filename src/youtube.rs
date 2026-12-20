@@ -2,6 +2,8 @@ use anyhow::{Result, bail, ensure};
 use eframe::egui;
 use url::Url;
 
+use crate::input::Action;
+
 pub(crate) struct YouTubeLink {
     browser: Url,
     embed: Url,
@@ -98,8 +100,14 @@ impl YouTube {
         self.player.is_some()
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+        on_top: &mut bool,
+    ) -> bool {
         let mut open = false;
+        let mut editing = false;
         ui.add_space(6.);
         ui.horizontal(|ui| {
             let field = ui.add_sized(
@@ -109,6 +117,7 @@ impl YouTube {
             if std::mem::take(&mut self.focus_input) {
                 field.request_focus();
             }
+            editing = field.has_focus() || field.lost_focus();
             open = ui.button("Open").clicked()
                 || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         });
@@ -124,11 +133,22 @@ impl YouTube {
             }
         }
         let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
-        ui.horizontal(|ui| {
+        if !editing
+            && ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(Action::from_event(event), Some((Action::Top, false))))
+            })
+        {
+            *on_top = !*on_top;
+        }
+        ui.horizontal_wrapped(|ui| {
             close |= ui.button("Back to viewer").clicked();
             if let Some(link) = &self.link {
                 ui.hyperlink_to("Open in browser", link.browser.as_str());
             }
+            ui.checkbox(on_top, "Always on top").on_hover_text("t");
         });
         if close {
             return true;

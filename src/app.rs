@@ -1804,7 +1804,7 @@ impl eframe::App for Viewer {
                 self.youtube = None;
                 self.refresh_status(ui.ctx());
                 ui.ctx().request_repaint();
-            } else if youtube.has_link() {
+            } else if youtube.has_player() {
                 self.close_video();
             }
             return;

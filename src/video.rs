@@ -900,6 +900,8 @@ impl Session {
             self.clock_progress = None;
             return None;
         }
+        // The backend fills gaps in the track, but silence cannot advance a device
+        // clock if the output callbacks themselves stop.
         let now = Instant::now();
         let (last, since) = self.clock_progress.get_or_insert((position, now));
         const CLOCK_STALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1851,13 +1853,25 @@ mod tests {
     }
 
     #[test]
+    fn short_audio_reaches_video_eof_without_reopening() -> anyhow::Result<()> {
+        playback_with_audio_track(0..50, true)
+    }
+
+    #[test]
     fn delayed_audio_advances_the_video_clock_and_preserves_the_track() -> anyhow::Result<()> {
+        // 110 video packets precede audio, more than the video pipeline can queue.
+        playback_with_audio_track(110..130, false)
+    }
+
+    fn playback_with_audio_track(
+        audio: std::ops::Range<i16>,
+        expect_eof: bool,
+    ) -> anyhow::Result<()> {
         use alhazen_core::audio::{AudioOutputConfig, NullOutput};
 
         let folder = tempfile::tempdir()?;
-        let path = folder.path().join("late-audio.webm");
-        // 110 video packets precede audio, more than the video pipeline can queue.
-        std::fs::write(&path, webm_with_track_times(110..130, 0..130))?;
+        let path = folder.path().join("audio.webm");
+        std::fs::write(&path, webm_with_track_times(audio, 0..130))?;
         let lease = FileLease {
             mailbox: Arc::new(Mailbox {
                 state: Mutex::new(Exchange {
@@ -1884,12 +1898,23 @@ mod tests {
         )?;
         assert!(player.has_audio());
         player.play();
+        let mut last_frame = Duration::ZERO;
         wait_for(|| {
             let _ = device.pull(960);
-            let _ = player.current_frame();
-            assert!(!matches!(player.state(), PlayerState::Error(_)));
-            player.position() >= Duration::from_millis(2400)
+            if let Some(frame) = player.current_frame() {
+                last_frame = frame.pts();
+            }
+            let state = player.state();
+            assert!(!matches!(state, PlayerState::Error(_)), "{state:?}");
+            if expect_eof {
+                state == PlayerState::Ended
+            } else {
+                player.position() >= Duration::from_millis(2400)
+            }
         });
+        if expect_eof {
+            assert!(last_frame >= Duration::from_millis(2400), "{last_frame:?}");
+        }
         Ok(())
     }
 

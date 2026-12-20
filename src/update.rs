@@ -12,6 +12,10 @@ use kaishin::{KaishinOptions, UpdateCheckState, UpdateOptions};
 use serde::Deserialize;
 use tokio::sync::watch;
 
+// Neither the GitHub archives nor Kaishin's Cargo rebuild enable this feature.
+const NEEDS_WEBVIEW_REBUILD: bool = cfg!(all(target_os = "linux", feature = "linux-webview"));
+const WEBVIEW_UPDATE_COMMAND: &str = "cargo install mihari --locked --features linux-webview";
+
 pub(super) enum Update {
     Check,
     Apply { yes: bool },
@@ -32,6 +36,12 @@ impl Update {
     }
 
     fn execute(self) -> Result<()> {
+        if NEEDS_WEBVIEW_REBUILD && matches!(self, Self::Apply { .. }) {
+            anyhow::bail!(
+                "Self-update would remove Linux WebView support. Run `{WEBVIEW_UPDATE_COMMAND}` instead."
+            );
+        }
+
         let opts = options();
         runtime()?.block_on(async {
             match self {
@@ -41,8 +51,13 @@ impl Update {
                         .context("failed to fetch latest release from GitHub")?;
                     let current = &opts.current_version;
                     if kaishin::is_update_available(current, &latest.tag_name)? {
+                        let command = if NEEDS_WEBVIEW_REBUILD {
+                            WEBVIEW_UPDATE_COMMAND
+                        } else {
+                            "mihari --self-update"
+                        };
                         println!(
-                            "Mihari {} is available (installed: {current}). Run `mihari --self-update` to install it.",
+                            "Mihari {} is available (installed: {current}). Run `{command}` to install it.",
                             latest.tag_name
                         );
                         if !latest.html_url.is_empty() {
@@ -77,6 +92,10 @@ impl AutomaticUpdate {
 }
 
 pub(super) fn start_automatic_update() -> Option<AutomaticUpdate> {
+    if NEEDS_WEBVIEW_REBUILD {
+        return None;
+    }
+
     let (cancel, mut cancelled) = watch::channel(false);
     let closing = cancelled.clone();
     match std::thread::Builder::new()
@@ -359,6 +378,21 @@ fn pause_in_private_console() {
 #[cfg(test)]
 mod tests {
     use super::{Path, is_cargo_build_output, replace_executable};
+
+    #[cfg(all(target_os = "linux", feature = "linux-webview"))]
+    #[test]
+    fn linux_webview_updates_require_reinstalling_with_the_feature() {
+        assert!(super::start_automatic_update().is_none());
+        for yes in [false, true] {
+            let error = super::Update::Apply { yes }.execute().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cargo install mihari --locked --features linux-webview"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[test]
     fn extracts_current_and_legacy_release_archive_names() -> anyhow::Result<()> {

@@ -135,7 +135,9 @@ Closing the viewer cancels pending update requests without starting the 24-hour 
 
 Automatic updates use GitHub release archives for both Cargo and direct installs and never rebuild from source. On Linux, Mihari keeps the current executable if the downloaded binary cannot run on the host. Automatic updates skip Cargo build outputs, including explicit-target builds and custom `--target-dir` directories with Cargo's build metadata.
 
-To check or update on demand, run these commands from a terminal:
+Linux builds with `linux-webview` skip automatic updates and refuse `--self-update`, because those updates would remove embedded YouTube playback. Use `mihari --check-update` to check for a newer release and `cargo install mihari --locked --features linux-webview` to install it without losing playback support.
+
+To check or update a standard build on demand, run these commands from a terminal:
 
 ```powershell
 mihari --check-update

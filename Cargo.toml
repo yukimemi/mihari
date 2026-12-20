@@ -10,7 +10,7 @@ readme = "README.md"
 include = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/build.rs", "/src/**", "/assets/**"]
 
 [dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["native", "native-aac", "native-mp3"] }
+alhazen-core = { version = "=0.9.1", default-features = false, features = ["native", "native-aac", "native-mp3"] }
 anyhow = "1.0.105"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -33,21 +33,21 @@ toml = "1.2.3"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["nvdec", "vaapi"] }
+alhazen-core = { version = "=0.9.1", default-features = false, features = ["nvdec", "vaapi"] }
 libc = "0.2.191"
 libloading = "0.9.1"
 tokio = { version = "1.54.2", features = ["process", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["audio-output", "videotoolbox"] }
+alhazen-core = { version = "=0.9.1", default-features = false, features = ["audio-output", "videotoolbox"] }
 
 [target.'cfg(windows)'.dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["audio-output"] }
+alhazen-core = { version = "=0.9.1", default-features = false, features = ["audio-output"] }
 eframe = { version = "0.38.1", default-features = false, features = ["system_fonts"] }
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console"] }
 
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
-alhazen-core = { version = "=0.7.3", default-features = false, features = ["media-foundation"] }
+alhazen-core = { version = "=0.9.1", default-features = false, features = ["media-foundation"] }
 
 [build-dependencies]
 cc = "1.14.0"

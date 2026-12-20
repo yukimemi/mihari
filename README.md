@@ -115,6 +115,18 @@ Container support does not guarantee codec support. Mihari uses its built-in dec
 
 On Linux, Mihari loads ALSA (`libasound.so.2`, packaged as `libasound2t64` or `libasound2` on Ubuntu/Debian) only when opening a video with an audio track. Without ALSA or an available audio device, the video plays without sound and image viewing works normally.
 
+## YouTube playback
+
+Click **Open URL…** in the viewer, press `Ctrl+L` (`⌘L` on macOS), or pass a YouTube URL at startup:
+
+```powershell
+mihari 'https://www.youtube.com/playlist?list=PLAYLIST_ID'
+```
+
+You can open a single video, a playlist, or a video within a playlist. Use the controls in the official YouTube player to play, seek, or navigate the playlist. **Open in browser** opens the link in your browser if a video cannot be embedded. **Back to viewer** stops playback and returns to the same local album, if one was open.
+
+Windows uses Microsoft Edge WebView2 Runtime and macOS uses the built-in WKWebView. The standard Linux binary does not require WebKitGTK. For in-window playback on Linux, install the WebKitGTK 4.1 development packages (for example, `libwebkit2gtk-4.1-dev` on Ubuntu/Debian), build with `cargo install mihari --locked --features linux-webview`, and run Mihari in an X11 session. On other Linux builds or on native Wayland, use **Open in browser**.
+
 ## Updates
 
 By default, opening the viewer checks for updates in the background. After a successful check, Mihari waits 24 hours before checking again. If a newer release has a matching prebuilt binary, Mihari installs it without prompting. The viewer stays open and uses the new version on the next launch. Set `auto_update = false` in your configuration to disable this behavior.

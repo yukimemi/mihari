@@ -17,6 +17,7 @@ mod thumbnail;
 mod update;
 mod video;
 mod video_rotation;
+mod youtube;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -24,7 +25,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{ArgGroup, Parser};
 use eframe::egui;
 
-use crate::{album::Album, app::Viewer, config::Config, update::Update};
+use crate::{album::Album, app::Viewer, config::Config, update::Update, youtube::YouTubeLink};
 
 #[derive(Parser)]
 #[command(
@@ -34,7 +35,7 @@ use crate::{album::Album, app::Viewer, config::Config, update::Update};
     group(ArgGroup::new("update").args(["check_update", "self_update"]).conflicts_with("viewer"))
 )]
 struct Args {
-    /// Image, video, directory, ZIP/CBZ archive, or DRM-free image EPUB to open.
+    /// Local media path or YouTube video or playlist URL to open.
     path: Option<PathBuf>,
     /// Load this teravars TOML file or discover config files in this directory.
     #[arg(short, long)]
@@ -71,10 +72,22 @@ fn main() -> Result<ExitCode> {
 
     let mut config = Config::load(args.config.as_deref())?;
     config.recurse = (config.recurse || args.recurse) && !args.no_recurse;
-    let album = match args.path {
-        Some(path) => Album::open(&path, config.recurse)
+    let youtube = args
+        .path
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .filter(|text| {
+            text.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            })
+        })
+        .map(YouTubeLink::parse)
+        .transpose()?;
+    let album = match (&args.path, &youtube) {
+        (_, Some(_)) => Album::open_folders(&[], false)?,
+        (Some(path), None) => Album::open(path, config.recurse)
             .with_context(|| format!("opening {}", path.display()))?,
-        None => Album::open_folders(&config.folders, config.recurse)?,
+        (None, None) => Album::open_folders(&config.folders, config.recurse)?,
     };
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
         .context("decoding the embedded Mihari icon")?;
@@ -93,7 +106,13 @@ fn main() -> Result<ExitCode> {
     let viewer_result = eframe::run_native(
         "Mihari",
         options,
-        Box::new(move |cc| Ok(Box::new(Viewer::new(cc.egui_ctx.clone(), album, config)?))),
+        Box::new(move |cc| {
+            let mut viewer = Viewer::new(cc.egui_ctx.clone(), album, config)?;
+            if let Some(link) = youtube {
+                viewer.open_youtube(&cc.egui_ctx, Some(link));
+            }
+            Ok(Box::new(viewer))
+        }),
     );
     if let Some(update) = automatic_update {
         update.stop();

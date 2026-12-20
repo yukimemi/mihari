@@ -26,6 +26,7 @@ use crate::{
     thumbnail::ThumbnailLoader,
     video::{Playback, VideoStatus},
     video_rotation::Rotation,
+    youtube::{YouTube, YouTubeLink},
 };
 
 const BACKGROUND: Color32 = Color32::from_gray(18);
@@ -176,6 +177,7 @@ pub(crate) struct Viewer {
     dims: DimensionLoader,
     desktop: Desktop,
     video: Playback,
+    youtube: Option<YouTube>,
     video_id: Option<usize>,
     video_playing: bool,
     volume: u8,
@@ -209,6 +211,7 @@ impl Viewer {
             dims: DimensionLoader::new(ctx.clone())?,
             desktop: Desktop::new(ctx.clone())?,
             video: Playback::new(ctx.clone())?,
+            youtube: None,
             video_id: None,
             video_playing: false,
             volume: 100,
@@ -292,6 +295,14 @@ impl Viewer {
             self.status.push_str("  ·  On top");
         }
         self.status.push_str("  ·  ? help");
+    }
+
+    pub(crate) fn open_youtube(&mut self, ctx: &Context, link: Option<YouTubeLink>) {
+        self.stop_slideshow(ctx);
+        self.close_video();
+        self.g_pending = false;
+        self.youtube = Some(YouTube::new(link));
+        ctx.send_viewport_cmd(ViewportCommand::Title("Mihari — YouTube".to_owned()));
     }
 
     fn open(&mut self, ctx: &Context, frame: &eframe::Frame, folder: bool) -> io::Result<()> {
@@ -1769,10 +1780,29 @@ fn shortcut_section(ui: &mut egui::Ui, section: &HelpSection) {
 
 impl eframe::App for Viewer {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if self.youtube.is_some() {
+            return;
+        }
+        if self.archive_prompt.is_none()
+            && self.move_prompt.is_none()
+            && !self.gallery.as_ref().is_some_and(Gallery::is_searching)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        {
+            self.open_youtube(ctx, None);
+            return;
+        }
         self.step_logic(ctx, |viewer, folder| viewer.open(ctx, frame, folder));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(youtube) = &mut self.youtube {
+            if youtube.show(ui, frame) {
+                self.youtube = None;
+                self.refresh_status(ui.ctx());
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         self.show_archive_prompt(ui.ctx());
         self.show_move_prompt(ui.ctx());
         if self.video_id.is_some() {
@@ -1813,6 +1843,21 @@ impl eframe::App for Viewer {
         };
         let status = painter.layout_no_wrap(status_text, font.clone(), TEXT);
         let mut status_clip = footer;
+        if self.archive_prompt.is_none() && self.move_prompt.is_none() && !self.help {
+            let button = Rect::from_min_max(
+                pos2(footer.right() - 107., footer.top() + 3.),
+                pos2(footer.right() - 7., footer.bottom() - 3.),
+            );
+            status_clip.max.x = button.left() - 5.;
+            if ui
+                .put(button, egui::Button::new("Open URL…"))
+                .on_hover_text("Open a YouTube video or playlist (Ctrl+L / ⌘L)")
+                .clicked()
+            {
+                self.open_youtube(ui.ctx(), None);
+                ui.ctx().request_repaint();
+            }
+        }
         if !self.help && visible.len() == 2 {
             let right = match self.direction {
                 Direction::Rtl => visible.start,
@@ -1829,7 +1874,7 @@ impl eframe::App for Viewer {
                 TEXT,
             );
             let label = Align2::RIGHT_CENTER
-                .anchor_size(pos2(footer.right() - 9., center_y), selection.size());
+                .anchor_size(pos2(status_clip.right() - 9., center_y), selection.size());
             let status_right = label.left() - 9.;
             if self.notice.is_none() || footer.left() + 9. + status.size().x <= status_right {
                 painter.galley(label.min, selection, TEXT);

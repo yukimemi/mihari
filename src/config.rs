@@ -236,8 +236,10 @@ mod tests {
         std::fs::write(&path, "")?;
         assert!(!Config::load(Some(&path)).unwrap().slideshow_shuffle);
 
-        std::fs::write(&path, "slideshow_shuffle = true")?;
-        assert!(Config::load(Some(&path)).unwrap().slideshow_shuffle);
+        std::fs::write(&path, "slideshow_shuffle = true\n[move]\nS = 'sorted'")?;
+        let config = Config::load(Some(&path)).unwrap();
+        assert!(config.slideshow_shuffle);
+        assert_eq!(config.move_keys.get(&'S'), Some(&dir.path().join("sorted")));
 
         std::fs::write(&path, "slideshow_shuffle = false")?;
         assert!(!Config::load(Some(&path)).unwrap().slideshow_shuffle);

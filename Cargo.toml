@@ -34,7 +34,7 @@ teravars = { version = "0.13.0", features = ["merge"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "sync"] }
 toml = "1.2.3"
 url = "2.5.9"
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alhazen-core = { version = "=0.9.1", default-features = false, features = ["nvdec", "vaapi"] }

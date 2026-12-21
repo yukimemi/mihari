@@ -153,6 +153,7 @@ pub(crate) enum Action {
     Move(char),
     Undo,
     Slideshow,
+    SlideshowShuffle,
     Top,
     Fullscreen,
     Help,
@@ -216,6 +217,7 @@ impl Action {
                 },
                 Key::O => Self::JumpHistory { forward: false },
                 Key::I => Self::JumpHistory { forward: true },
+                Key::S => Self::SlideshowShuffle,
                 _ => return None,
             }
         } else if modifiers.alt || modifiers.mac_cmd {
@@ -294,6 +296,11 @@ mod tests {
                 );
                 assert!(action(key, ctrl, true).is_none());
             }
+            assert!(matches!(
+                action(Key::S, ctrl, false),
+                Some(Action::SlideshowShuffle)
+            ));
+            assert!(action(Key::S, ctrl, true).is_none());
             for modified in [
                 Modifiers {
                     shift: true,
@@ -306,11 +313,21 @@ mod tests {
                 },
             ] {
                 assert!(action(Key::F, modified, false).is_none());
+                assert!(action(Key::S, modified, false).is_none());
             }
             assert!(action(Key::Num1, ctrl, false).is_none());
             assert!(action(Key::Tab, ctrl, false).is_none());
         }
         assert!(action(Key::F, Modifiers::MAC_CMD, false).is_none());
+        assert!(action(Key::S, Modifiers::MAC_CMD, false).is_none());
+        assert!(matches!(
+            action(Key::S, Modifiers::NONE, false),
+            Some(Action::Slideshow)
+        ));
+        assert!(matches!(
+            action(Key::S, Modifiers::SHIFT, false),
+            Some(Action::Move('S'))
+        ));
     }
 
     #[test]

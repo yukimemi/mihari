@@ -52,6 +52,7 @@ Mihari accepts local stylesheets that only reset margins, padding, or font size 
 | `Ctrl+C`, `Ctrl+P`, `Ctrl+E` | Copy original-resolution image data, copy its local path, open its containing folder |
 | A key from `[move]`, `u` | Move the selected image, undo the last move |
 | `s`, `t` | Toggle slideshow, toggle always-on-top |
+| `Ctrl+S` | Toggle slideshow shuffle |
 | `f`, `Esc` | Toggle fullscreen; dismiss help, exit fullscreen, or stop the slideshow |
 | `?` / `F1`, `q` | Help, quit |
 
@@ -95,6 +96,8 @@ In spread mode, `[` and `]` change the page pairing. For example, `]` shifts pag
 Page jumps count album entries from the selected page, regardless of reading direction. In spread mode they preserve the current pairing and move to the adjacent spread if the target would remain in the current spread. Jumps stop at album bounds without opening another archive. Page jumps and `gg` / `G` record the previous location when the visible page or spread changes; a new jump discards newer history. Opening another album resets jump history. Moved files are removed from history even if restored by undo.
 
 Moves and undos never overwrite existing files. You can undo multiple moves until you open another album or quit. The slideshow loops and restores the pre-slideshow window level when stopped. Always-on-top is not supported on Wayland.
+
+Local slideshow order is sequential by default. Press `Ctrl+S` (or set `slideshow_shuffle = true` in the configuration) to toggle shuffle, either before starting or while a slideshow is running. Shuffle visits each page, spread, or video in the current album once before reshuffling without immediately repeating the last displayed unit when more than one exists. Manual navigation keeps album order, and YouTube playlist playback is unchanged.
 
 ## Local video playback
 
@@ -170,6 +173,7 @@ half_page_jump = 5             # Ctrl-d / Ctrl-u, positive source page count
 thumbnail_size = 160           # Initial gallery size (96, 128, 160, 224, 320)
 slideshow_seconds = 5
 slideshow_always_on_top = true
+slideshow_shuffle = false       # Shuffle local slideshow order (toggle with Ctrl+S)
 auto_update = true              # Set to false to skip automatic updates
 
 [vars]

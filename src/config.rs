@@ -29,6 +29,7 @@ pub(crate) struct Config {
     pub(crate) half_page_jump: usize,
     pub(crate) slideshow_seconds: u64,
     pub(crate) slideshow_always_on_top: bool,
+    pub(crate) slideshow_shuffle: bool,
     pub(crate) auto_update: bool,
     pub(crate) thumbnail_size: usize,
     #[serde(rename = "move")]
@@ -48,6 +49,7 @@ impl Default for Config {
             half_page_jump: 5,
             slideshow_seconds: 5,
             slideshow_always_on_top: true,
+            slideshow_shuffle: false,
             auto_update: true,
             thumbnail_size: 160,
             move_keys: BTreeMap::new(),
@@ -224,6 +226,32 @@ mod tests {
         assert_eq!(read_size(&path, 128), 96);
         std::fs::write(&path, "broken")?;
         assert_eq!(read_size(&path, 128), 128);
+        Ok(())
+    }
+
+    #[test]
+    fn slideshow_shuffle_defaults_to_false_and_parses_bool() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "")?;
+        assert!(!Config::load(Some(&path)).unwrap().slideshow_shuffle);
+
+        std::fs::write(&path, "slideshow_shuffle = true\n[move]\nS = 'sorted'")?;
+        let config = Config::load(Some(&path)).unwrap();
+        assert!(config.slideshow_shuffle);
+        assert_eq!(config.move_keys.get(&'S'), Some(&dir.path().join("sorted")));
+
+        std::fs::write(&path, "slideshow_shuffle = false")?;
+        assert!(!Config::load(Some(&path)).unwrap().slideshow_shuffle);
+
+        for invalid in ["'true'", "1"] {
+            std::fs::write(&path, format!("slideshow_shuffle = {invalid}"))?;
+            let error = Config::load(Some(&path)).err().expect(invalid);
+            assert!(
+                format!("{error:#}").contains("slideshow_shuffle"),
+                "{invalid}: {error:#}"
+            );
+        }
         Ok(())
     }
 }

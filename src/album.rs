@@ -387,10 +387,8 @@ impl Album {
         );
     }
 
-    fn image_run(&self) -> Range<usize> {
-        let boundary = self
-            .video_indices
-            .partition_point(|&index| index < self.active);
+    fn image_run(&self, index: usize) -> Range<usize> {
+        let boundary = self.video_indices.partition_point(|&video| video < index);
         let start = if boundary == 0 {
             0
         } else {
@@ -408,24 +406,40 @@ impl Album {
         cover && run_start == 0
     }
 
-    fn visible_image_spread(&self, cover: bool, run: &Range<usize>) -> Range<usize> {
+    fn visible_image_spread(&self, index: usize, cover: bool, run: &Range<usize>) -> Range<usize> {
         let first_pair =
             run.start + usize::from(Self::run_has_cover(cover, run.start) != self.spread_shifted);
-        if self.active < first_pair {
-            return self.active..self.active + 1;
+        if index < first_pair {
+            return index..index + 1;
         }
-        let start = self.active - (self.active - first_pair) % 2;
+        let start = index - (index - first_pair) % 2;
         start..(start + 2).min(run.end)
     }
 
-    pub(crate) fn visible(&self, spread: bool, cover: bool) -> Range<usize> {
-        let Some(page) = self.pages.get(self.active) else {
+    pub(crate) fn visible_at(&self, index: usize, spread: bool, cover: bool) -> Range<usize> {
+        let Some(page) = self.pages.get(index) else {
             return 0..0;
         };
         if !spread || page.kind == PageKind::Video {
-            return self.active..self.active + 1;
+            return index..index + 1;
         }
-        self.visible_image_spread(cover, &self.image_run())
+        self.visible_image_spread(index, cover, &self.image_run(index))
+    }
+
+    pub(crate) fn visible(&self, spread: bool, cover: bool) -> Range<usize> {
+        self.visible_at(self.active, spread, cover)
+    }
+
+    pub(crate) fn display_units(&self, spread: bool, cover: bool) -> Vec<Range<usize>> {
+        let mut units = Vec::new();
+        let mut index = 0;
+        while index < self.pages.len() {
+            let range = self.visible_at(index, spread, cover);
+            debug_assert!(!range.is_empty() && range.start == index);
+            index = range.end;
+            units.push(range);
+        }
+        units
     }
 
     /// Moves one displayed spread (or single page), without recording a jump.
@@ -470,8 +484,8 @@ impl Album {
         else {
             return false;
         };
-        let run = self.image_run();
-        let start = self.visible_image_spread(cover, &run).start;
+        let run = self.image_run(self.active);
+        let start = self.visible_image_spread(self.active, cover, &run).start;
         let shifted = if forward {
             start + 1
         } else if let Some(previous) = start.checked_sub(1) {
@@ -923,6 +937,7 @@ mod tests {
         let paired = [0..2, 2..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
         let covers = [0..1, 1..3, 3..4, 4..5, 5..7, 7..9, 9..10, 10..12];
         for (cover, expected) in [(false, &paired[..]), (true, &covers[..])] {
+            assert_eq!(album.display_units(true, cover), expected);
             album.select(0);
             assert!(!album.step_display(false, false, true, cover));
             for range in &expected[..expected.len() - 1] {
@@ -1252,6 +1267,44 @@ mod tests {
         assert_eq!(
             folder.adjacent_archive(ArchiveDirection::Next).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn display_units_match_single_spread_cover_shift_and_video_boundaries() {
+        assert!(album(0).display_units(false, true).is_empty());
+        assert!(album(0).display_units(true, true).is_empty());
+        assert_eq!(
+            album(1).display_units(true, true),
+            std::slice::from_ref(&(0..1))
+        );
+        assert_eq!(
+            album(2).display_units(true, false),
+            std::slice::from_ref(&(0..2))
+        );
+        assert_eq!(album(2).display_units(true, true), [0..1, 1..2]);
+
+        let mut mixed = album(7);
+        mixed.pages[3].kind = PageKind::Video;
+        mixed.rebuild_video_indices();
+        assert_eq!(
+            mixed.display_units(false, true),
+            [0..1, 1..2, 2..3, 3..4, 4..5, 5..6, 6..7]
+        );
+        assert_eq!(
+            mixed.display_units(true, false),
+            [0..2, 2..3, 3..4, 4..6, 6..7]
+        );
+        assert_eq!(
+            mixed.display_units(true, true),
+            [0..1, 1..3, 3..4, 4..6, 6..7]
+        );
+
+        mixed.select(1);
+        assert!(mixed.shift_spread(true, true));
+        assert_eq!(
+            mixed.display_units(true, true),
+            [0..2, 2..3, 3..4, 4..5, 5..7]
         );
     }
 }

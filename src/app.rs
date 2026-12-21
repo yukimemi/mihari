@@ -53,10 +53,91 @@ fn file_name(page: &Page) -> String {
         .into_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DisplayUnit {
+    lead_index: usize,
+    lead_id: usize,
+    tail_id: usize,
+}
+
+impl DisplayUnit {
+    fn from_range(pages: &[Page], range: Range<usize>) -> Self {
+        Self {
+            lead_index: range.start,
+            lead_id: pages[range.start].id,
+            tail_id: pages[range.end - 1].id,
+        }
+    }
+}
+
+struct ShuffleDeck {
+    rng: fastrand::Rng,
+    layout: Vec<DisplayUnit>,
+    remaining: Vec<DisplayUnit>,
+    last_shown: Option<DisplayUnit>,
+}
+
+impl ShuffleDeck {
+    fn new(units: &[DisplayUnit], current: Option<DisplayUnit>) -> Self {
+        Self::with_rng(fastrand::Rng::new(), units, current)
+    }
+
+    fn with_rng(rng: fastrand::Rng, units: &[DisplayUnit], current: Option<DisplayUnit>) -> Self {
+        let mut deck = Self {
+            rng,
+            layout: Vec::new(),
+            remaining: Vec::new(),
+            last_shown: None,
+        };
+        deck.rebuild(units, current);
+        deck
+    }
+
+    fn rebuild(&mut self, units: &[DisplayUnit], current: Option<DisplayUnit>) {
+        self.layout.clear();
+        self.layout.extend_from_slice(units);
+        self.remaining.clear();
+        self.remaining
+            .extend(units.iter().copied().filter(|&unit| Some(unit) != current));
+        self.rng.shuffle(&mut self.remaining);
+        self.last_shown = current.filter(|unit| units.contains(unit));
+    }
+
+    fn sync(&mut self, units: &[DisplayUnit], current: Option<DisplayUnit>) {
+        if self.layout.as_slice() != units {
+            self.rebuild(units, current);
+            return;
+        }
+        if let Some(unit) = current {
+            self.remaining.retain(|&candidate| candidate != unit);
+            self.last_shown = Some(unit);
+        }
+    }
+
+    fn next(&mut self) -> Option<DisplayUnit> {
+        if self.layout.len() <= 1 {
+            return None;
+        }
+        if self.remaining.is_empty() {
+            self.remaining.extend_from_slice(&self.layout);
+            self.rng.shuffle(&mut self.remaining);
+            if self.remaining.last().copied() == self.last_shown {
+                let last = self.remaining.len() - 1;
+                let swap = self.rng.usize(..last);
+                self.remaining.swap(swap, last);
+            }
+        }
+        let next = self.remaining.pop()?;
+        self.last_shown = Some(next);
+        Some(next)
+    }
+}
+
 struct Slideshow {
     deadline: Option<Instant>,
     on_top: bool,
     held: bool,
+    deck: Option<ShuffleDeck>,
 }
 
 enum SlideContent {
@@ -189,6 +270,7 @@ pub(crate) struct Viewer {
     fullscreen: bool,
     manual_top: bool,
     slideshow: Option<Slideshow>,
+    slideshow_shuffle: bool,
     g_pending: bool,
     gallery: Option<Gallery>,
     saved_gallery: Option<(usize, Gallery)>,
@@ -219,6 +301,7 @@ impl Viewer {
             show_resolution: false,
             spread: config.spread,
             direction: config.direction,
+            slideshow_shuffle: config.slideshow_shuffle,
             config,
             fullscreen: false,
             manual_top: false,
@@ -240,6 +323,58 @@ impl Viewer {
 
     fn visible(&self) -> Range<usize> {
         self.album.visible(self.spread, self.config.cover)
+    }
+
+    fn display_units(&self) -> Vec<DisplayUnit> {
+        let pages = self.album.pages();
+        self.album
+            .display_units(self.spread, self.config.cover)
+            .into_iter()
+            .map(|range| DisplayUnit::from_range(pages, range))
+            .collect()
+    }
+
+    fn current_display_unit(&self) -> Option<DisplayUnit> {
+        let visible = self.visible();
+        (!visible.is_empty()).then(|| DisplayUnit::from_range(self.album.pages(), visible))
+    }
+
+    fn sync_shuffle_deck(&mut self) {
+        if self.slideshow.is_none() {
+            return;
+        }
+        if !self.slideshow_shuffle {
+            if let Some(slide) = &mut self.slideshow {
+                slide.deck = None;
+            }
+            return;
+        }
+        let units = self.display_units();
+        let current = self.current_display_unit();
+        if let Some(slide) = &mut self.slideshow {
+            match &mut slide.deck {
+                Some(deck) => deck.sync(&units, current),
+                None => slide.deck = Some(ShuffleDeck::new(&units, current)),
+            }
+        }
+    }
+
+    fn advance_slideshow(&mut self) -> bool {
+        if !self.slideshow_shuffle {
+            return self
+                .album
+                .step_display(true, true, self.spread, self.config.cover);
+        }
+        let Some(next) = self
+            .slideshow
+            .as_mut()
+            .and_then(|slide| slide.deck.as_mut())
+            .and_then(ShuffleDeck::next)
+        else {
+            return false;
+        };
+        self.album.select(next.lead_index);
+        true
     }
 
     fn on_top(&self) -> bool {
@@ -288,8 +423,11 @@ impl Viewer {
             (true, Direction::Rtl) => "Spread RTL",
             (true, Direction::Ltr) => "Spread LTR",
         });
-        if self.slideshow.is_some() {
-            self.status.push_str("  ·  Slideshow");
+        match (self.slideshow.is_some(), self.slideshow_shuffle) {
+            (true, true) => self.status.push_str("  ·  Slideshow (shuffle)"),
+            (true, false) => self.status.push_str("  ·  Slideshow"),
+            (false, true) => self.status.push_str("  ·  Shuffle"),
+            (false, false) => {}
         }
         if self.on_top() {
             self.status.push_str("  ·  On top");
@@ -339,6 +477,9 @@ impl Viewer {
     fn open_path(&mut self, path: &Path) -> io::Result<()> {
         self.album = Album::open(path, self.config.recurse)?;
         self.close_video();
+        if let Some(slide) = &mut self.slideshow {
+            slide.deck = None;
+        }
         self.saved_gallery = None;
         self.archive_prompt = None;
         self.move_prompt = None;
@@ -656,36 +797,40 @@ impl Viewer {
             _ => {}
         }
         self.notice = None;
-        if let Some(slide) = &mut self.slideshow {
+        if !matches!(action, Action::SlideshowShuffle)
+            && let Some(slide) = &mut self.slideshow
+        {
             slide.deadline = None;
         }
         let visible = self.visible();
-        match action {
+        let changed = match action {
             Action::Previous | Action::Next => {
                 let forward = matches!(action, Action::Next);
                 if self
                     .album
                     .step_display(forward, false, self.spread, self.config.cover)
                 {
-                    return true;
+                    true
+                } else {
+                    if !repeat {
+                        self.prompt_adjacent_archive(if forward {
+                            ArchiveDirection::Next
+                        } else {
+                            ArchiveDirection::Previous
+                        });
+                    }
+                    false
                 }
-                if !repeat {
-                    self.prompt_adjacent_archive(if forward {
-                        ArchiveDirection::Next
-                    } else {
-                        ArchiveDirection::Previous
-                    });
-                }
-                return false;
             }
             Action::ShiftSpreadBackward | Action::ShiftSpreadForward if self.spread => {
-                return self.album.shift_spread(
+                self.album.shift_spread(
                     self.config.cover,
                     matches!(action, Action::ShiftSpreadForward),
-                );
+                )
             }
             Action::FirstPrefix => {
                 self.album.jump_to(0, self.spread, self.config.cover);
+                true
             }
             Action::Last => {
                 self.album.jump_to(
@@ -693,6 +838,7 @@ impl Viewer {
                     self.spread,
                     self.config.cover,
                 );
+                true
             }
             Action::PageJump { forward, full } => {
                 let count = if full {
@@ -702,25 +848,33 @@ impl Viewer {
                 };
                 self.album
                     .jump_pages(count, forward, self.spread, self.config.cover);
+                true
             }
             Action::JumpHistory { forward } => {
                 self.album
                     .traverse_jumps(forward, self.spread, self.config.cover);
+                true
             }
             Action::OpenFile | Action::OpenFolder => {
                 if let Err(error) = open_dialog(self, matches!(action, Action::OpenFolder)) {
                     self.notice = Some(format!("Open failed: {error}"));
                 }
+                true
             }
             Action::Gallery => {
                 self.enter_gallery(ctx);
+                true
             }
-            Action::Spread => self.spread = !self.spread,
+            Action::Spread => {
+                self.spread = !self.spread;
+                true
+            }
             Action::Direction => {
                 self.direction = match self.direction {
                     Direction::Rtl => Direction::Ltr,
                     Direction::Ltr => Direction::Rtl,
                 };
+                true
             }
             Action::SelectOther if visible.len() == 2 => {
                 self.album.select(if self.album.active() == visible.start {
@@ -728,6 +882,7 @@ impl Viewer {
                 } else {
                     visible.start
                 });
+                true
             }
             Action::Move(key) => {
                 if let Some(page) = self.album.pages().get(self.album.active()) {
@@ -747,22 +902,33 @@ impl Viewer {
                         }
                     }
                 }
+                true
             }
             Action::Undo => {
                 self.stop_slideshow(ctx);
                 self.undo_move(ctx);
+                true
             }
-            Action::Slideshow if self.slideshow.is_some() => self.stop_slideshow(ctx),
+            Action::Slideshow if self.slideshow.is_some() => {
+                self.stop_slideshow(ctx);
+                true
+            }
             Action::Slideshow if !visible.is_empty() => {
                 self.slideshow = Some(Slideshow {
                     deadline: None,
                     on_top: self.manual_top || self.config.slideshow_always_on_top,
                     held: false,
+                    deck: None,
                 });
                 if self.video_id.is_some() {
                     self.play_video(true);
                 }
                 self.apply_top(ctx);
+                true
+            }
+            Action::SlideshowShuffle => {
+                self.slideshow_shuffle = !self.slideshow_shuffle;
+                true
             }
             Action::Top => {
                 if let Some(slide) = &mut self.slideshow {
@@ -771,14 +937,30 @@ impl Viewer {
                     self.manual_top = !self.manual_top;
                 }
                 self.apply_top(ctx);
+                true
             }
-            Action::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
-            Action::Help => self.help = true,
-            Action::Escape if self.fullscreen => self.set_fullscreen(ctx, false),
-            Action::Escape => self.stop_slideshow(ctx),
-            _ => return false,
+            Action::Fullscreen => {
+                self.set_fullscreen(ctx, !self.fullscreen);
+                true
+            }
+            Action::Help => {
+                self.help = true;
+                true
+            }
+            Action::Escape if self.fullscreen => {
+                self.set_fullscreen(ctx, false);
+                true
+            }
+            Action::Escape => {
+                self.stop_slideshow(ctx);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.sync_shuffle_deck();
         }
-        true
+        changed
     }
 
     fn enter_gallery(&mut self, ctx: &Context) {
@@ -1215,9 +1397,7 @@ impl Viewer {
                 false
             }
             SlideStep::Advance => {
-                let changed = self
-                    .album
-                    .step_display(true, true, self.spread, self.config.cover);
+                let changed = self.advance_slideshow();
                 if changed {
                     ctx.request_repaint();
                 }
@@ -1482,6 +1662,7 @@ impl Viewer {
                     ("Tab", "Select the other page in a spread"),
                     ("[ / ]", "Shift spread back / forward one page"),
                     ("s", "Toggle slideshow"),
+                    ("Ctrl+S", "Toggle slideshow shuffle"),
                     ("t", "Toggle always on top"),
                     ("f", "Toggle fullscreen"),
                 ],
@@ -1991,6 +2172,7 @@ mod tests {
             deadline: None,
             on_top: false,
             held: false,
+            deck: None,
         };
         let now = Instant::now();
         let delay = Duration::from_secs(3);
@@ -2013,6 +2195,7 @@ mod tests {
             deadline: None,
             on_top: false,
             held: false,
+            deck: None,
         };
         let now = Instant::now();
         let delay = Duration::from_secs(3);
@@ -2633,6 +2816,7 @@ mod tests {
             deadline: Some(Instant::now() - Duration::from_secs(1)),
             on_top: false,
             held: false,
+            deck: None,
         });
         step(
             &ctx,
@@ -2710,6 +2894,422 @@ mod tests {
         assert_eq!(current_archive(&viewer), vol10);
         assert_eq!(viewer.album.active(), 1);
 
+        Ok(())
+    }
+
+    #[test]
+    fn shuffle_deck_cycles_without_repeats_or_boundary_duplicates() {
+        let unit = |id| DisplayUnit {
+            lead_index: id,
+            lead_id: id,
+            tail_id: id,
+        };
+        let mut empty = ShuffleDeck::with_rng(fastrand::Rng::with_seed(1), &[], None);
+        assert_eq!(empty.next(), None);
+
+        let single = [unit(0)];
+        let mut one = ShuffleDeck::with_rng(fastrand::Rng::with_seed(1), &single, Some(unit(0)));
+        assert_eq!(one.next(), None);
+
+        for count in [2usize, 3, 5] {
+            let units: Vec<_> = (0..count).map(unit).collect();
+            for seed in 0..32u64 {
+                let start = units[seed as usize % count];
+                let mut deck =
+                    ShuffleDeck::with_rng(fastrand::Rng::with_seed(seed), &units, Some(start));
+                let mut current = start;
+                let mut seen = vec![current];
+                for _ in 1..count {
+                    let next = deck.next().unwrap();
+                    assert_ne!(next, current);
+                    seen.push(next);
+                    current = next;
+                }
+                assert_eq!(seen.len(), count);
+                assert_eq!(seen.iter().copied().collect::<HashSet<_>>().len(), count);
+
+                for _cycle in 0..4 {
+                    let prev_end = current;
+                    let mut cycle_seen = Vec::with_capacity(count);
+                    for step in 0..count {
+                        let next = deck.next().unwrap();
+                        if step == 0 {
+                            assert_ne!(
+                                next, prev_end,
+                                "boundary repeat for count={count}, seed={seed}"
+                            );
+                        }
+                        cycle_seen.push(next);
+                        current = next;
+                    }
+                    assert_eq!(
+                        cycle_seen.iter().copied().collect::<HashSet<_>>().len(),
+                        count
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shuffled_slideshow_rotates_mixed_media_preserves_spreads_covers_and_jump_history()
+    -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in [
+            "1.png", "2.png", "3.png", "4.mp4", "5.png", "6.png", "7.webm",
+        ] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        for (cover, expected_units) in [
+            (true, vec![0..1, 1..3, 3..4, 4..6, 6..7]),
+            (false, vec![0..2, 2..3, 3..4, 4..6, 6..7]),
+        ] {
+            let config = Config {
+                spread: true,
+                cover,
+                slideshow_shuffle: true,
+                ..Config::default()
+            };
+            let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+            assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+            let units = viewer.display_units();
+            let current = viewer.current_display_unit();
+            viewer.slideshow.as_mut().unwrap().deck = Some(ShuffleDeck::with_rng(
+                fastrand::Rng::with_seed(42),
+                &units,
+                current,
+            ));
+
+            let mut visited = vec![viewer.visible()];
+            for _ in 1..expected_units.len() {
+                assert!(viewer.advance_slideshow());
+                visited.push(viewer.visible());
+            }
+            for range in &visited {
+                assert!(
+                    expected_units.contains(range),
+                    "unexpected range {range:?} for cover={cover}"
+                );
+            }
+            assert_eq!(
+                visited.iter().cloned().collect::<HashSet<_>>(),
+                expected_units.iter().cloned().collect::<HashSet<_>>()
+            );
+
+            // Cycle boundary must not immediately repeat the last unit, and cycle 2 covers all units.
+            let prev_end = visited.last().unwrap().clone();
+            let mut cycle2 = Vec::new();
+            for step in 0..expected_units.len() {
+                assert!(viewer.advance_slideshow());
+                let visible = viewer.visible();
+                if step == 0 {
+                    assert_ne!(visible, prev_end);
+                }
+                cycle2.push(visible);
+            }
+            assert_eq!(
+                cycle2.iter().cloned().collect::<HashSet<_>>(),
+                expected_units.iter().cloned().collect::<HashSet<_>>()
+            );
+
+            // Slideshow advances must not record jump history.
+            assert!(!viewer.album.traverse_jumps(false, true, cover));
+            assert!(!viewer.album.traverse_jumps(true, true, cover));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shuffled_slideshow_manual_navigation_tab_and_layout_changes() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png", "4.png", "5.png", "6.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let config = Config {
+            spread: true,
+            cover: false,
+            ..Config::default()
+        };
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+
+        // Default is sequential; help advertises Ctrl+S.
+        assert!(!viewer.slideshow_shuffle);
+        assert!(!viewer.status.contains("Shuffle"));
+        assert!(viewer.help_sections().iter().any(|section| {
+            section
+                .rows
+                .iter()
+                .any(|(key, desc)| key == "Ctrl+S" && desc.contains("shuffle"))
+        }));
+
+        // Toggle shuffle on while stopped updates status.
+        assert!(viewer.key(Action::SlideshowShuffle, false, &ctx, |_, _| unreachable!()));
+        viewer.refresh_status(&ctx);
+        assert!(viewer.slideshow_shuffle);
+        assert!(viewer.status.contains("Shuffle"));
+
+        // Start slideshow on spread 0..2; footer shows Slideshow (shuffle).
+        assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        viewer.refresh_status(&ctx);
+        assert!(viewer.status.contains("Slideshow (shuffle)"));
+
+        // Tab inside the same spread does not consume another unit or shrink remaining.
+        let remaining_before_tab = viewer
+            .slideshow
+            .as_ref()
+            .unwrap()
+            .deck
+            .as_ref()
+            .unwrap()
+            .remaining
+            .len();
+        assert_eq!(remaining_before_tab, 2);
+        assert!(viewer.key(Action::SelectOther, false, &ctx, |_, _| unreachable!()));
+        assert_eq!(viewer.album.active(), 1);
+        assert_eq!(viewer.visible(), 0..2);
+        assert_eq!(
+            viewer
+                .slideshow
+                .as_ref()
+                .unwrap()
+                .deck
+                .as_ref()
+                .unwrap()
+                .remaining
+                .len(),
+            2
+        );
+
+        // Manual Next follows album order (0..2 -> 2..4) and consumes 2..4 from the deck.
+        assert!(viewer.key(Action::Next, false, &ctx, |_, _| unreachable!()));
+        assert_eq!(viewer.visible(), 2..4);
+        let remaining_after_manual = &viewer
+            .slideshow
+            .as_ref()
+            .unwrap()
+            .deck
+            .as_ref()
+            .unwrap()
+            .remaining;
+        assert_eq!(remaining_after_manual.len(), 1);
+        assert!(viewer.advance_slideshow());
+        assert_eq!(viewer.visible(), 4..6);
+
+        // Shifting spread rebuilds the deck from the current visible unit with new pairings.
+        assert!(!viewer.key(Action::FirstPrefix, false, &ctx, |_, _| unreachable!()));
+        assert!(viewer.key(Action::FirstPrefix, false, &ctx, |_, _| unreachable!()));
+        assert_eq!(viewer.visible(), 0..2);
+        assert!(viewer.key(
+            Action::ShiftSpreadForward,
+            false,
+            &ctx,
+            |_, _| unreachable!()
+        ));
+        // Shifted spreads: [0..1, 1..3, 3..5, 5..6], currently on 1..3.
+        assert_eq!(viewer.visible(), 1..3);
+        let mut shifted_seen = vec![viewer.visible()];
+        for _ in 0..3 {
+            assert!(viewer.advance_slideshow());
+            shifted_seen.push(viewer.visible());
+        }
+        assert_eq!(
+            shifted_seen.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([0..1, 1..3, 3..5, 5..6])
+        );
+
+        // Toggling spread to single-page mode rebuilds deck with all 6 individual pages.
+        assert!(viewer.key(Action::Spread, false, &ctx, |_, _| unreachable!()));
+        assert!(!viewer.spread);
+        let mut single_seen = vec![viewer.visible()];
+        for _ in 0..5 {
+            assert!(viewer.advance_slideshow());
+            single_seen.push(viewer.visible());
+        }
+        assert_eq!(
+            single_seen.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([0..1, 1..2, 2..3, 3..4, 4..5, 5..6])
+        );
+
+        // Toggling Ctrl+S off while running switches back to sequential without stopping slideshow.
+        assert!(viewer.key(Action::SlideshowShuffle, false, &ctx, |_, _| unreachable!()));
+        viewer.refresh_status(&ctx);
+        assert!(viewer.slideshow.is_some());
+        assert!(!viewer.slideshow_shuffle);
+        assert!(viewer.slideshow.as_ref().unwrap().deck.is_none());
+        assert!(viewer.status.contains("Slideshow"));
+        assert!(!viewer.status.contains("shuffle"));
+        let start = viewer.album.active();
+        assert!(viewer.advance_slideshow());
+        assert_eq!(viewer.album.active(), (start + 1) % 6);
+
+        // Stopping slideshow discards deck; toggling shuffle back on stays sticky across restarts.
+        assert!(viewer.key(Action::SlideshowShuffle, false, &ctx, |_, _| unreachable!()));
+        assert!(viewer.slideshow.as_ref().unwrap().deck.is_some());
+        assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        assert!(viewer.slideshow.is_none());
+        assert!(viewer.slideshow_shuffle);
+        Ok(())
+    }
+
+    #[test]
+    fn shuffled_slideshow_toggle_preserves_current_spread_and_deadline() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["1.png", "2.png", "3.png", "4.png", "5.png"] {
+            std::fs::write(folder.path().join(name), [])?;
+        }
+        let ctx = Context::default();
+        let config = Config {
+            spread: true,
+            cover: true,
+            ..Config::default()
+        };
+        let mut viewer = Viewer::new(ctx.clone(), Album::open(folder.path(), false)?, config)?;
+        let press = |viewer: &mut Viewer, action| {
+            assert!(viewer.key(action, false, &ctx, |_, _| unreachable!()));
+        };
+        press(&mut viewer, Action::Next);
+        press(&mut viewer, Action::SelectOther);
+        assert_eq!(viewer.album.active(), 2);
+        assert_eq!(viewer.visible(), 1..3);
+        press(&mut viewer, Action::Slideshow);
+
+        let now = Instant::now();
+        let interval = Duration::from_secs(5);
+        let elapsed = Duration::from_secs(2);
+        assert_eq!(
+            viewer
+                .slideshow
+                .as_mut()
+                .unwrap()
+                .step(now, interval, SlideContent::Timed, false),
+            SlideStep::RepaintIn(interval)
+        );
+        for _ in 0..3 {
+            press(&mut viewer, Action::SlideshowShuffle);
+            assert_eq!(viewer.album.active(), 2);
+            assert_eq!(
+                viewer.slideshow.as_mut().unwrap().step(
+                    now + elapsed,
+                    interval,
+                    SlideContent::Timed,
+                    false
+                ),
+                SlideStep::RepaintIn(interval - elapsed)
+            );
+        }
+        assert_eq!(
+            viewer.slideshow.as_mut().unwrap().step(
+                now + interval,
+                interval,
+                SlideContent::Timed,
+                false
+            ),
+            SlideStep::Advance
+        );
+
+        let mut remaining = HashSet::new();
+        for _ in 0..2 {
+            assert!(viewer.advance_slideshow());
+            remaining.insert(viewer.visible());
+        }
+        assert_eq!(remaining, HashSet::from([0..1, 3..5]));
+        Ok(())
+    }
+
+    #[test]
+    fn shuffled_slideshow_handles_empty_and_single_display_unit_albums() -> anyhow::Result<()> {
+        let ctx = Context::default();
+
+        // Empty album: Ctrl+S toggles preference, s does not start slideshow.
+        let mut empty = Viewer::new(ctx.clone(), Album::default(), Config::default())?;
+        assert!(empty.key(Action::SlideshowShuffle, false, &ctx, |_, _| unreachable!()));
+        assert!(empty.slideshow_shuffle);
+        assert!(!empty.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        assert!(empty.slideshow.is_none());
+
+        // Single image album: slideshow waits without advancing.
+        let single_img = tempfile::tempdir()?;
+        std::fs::write(single_img.path().join("only.png"), [])?;
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(single_img.path(), false)?,
+            Config {
+                slideshow_shuffle: true,
+                ..Config::default()
+            },
+        )?;
+        assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        assert!(!viewer.advance_slideshow());
+        assert_eq!(viewer.visible(), 0..1);
+
+        // Single 2-page spread (spread=true, cover=false): single unit waits; toggling spread splits into 2.
+        let two_img = tempfile::tempdir()?;
+        std::fs::write(two_img.path().join("1.png"), [])?;
+        std::fs::write(two_img.path().join("2.png"), [])?;
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(two_img.path(), false)?,
+            Config {
+                spread: true,
+                cover: false,
+                slideshow_shuffle: true,
+                ..Config::default()
+            },
+        )?;
+        assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        assert_eq!(viewer.visible(), 0..2);
+        assert!(!viewer.advance_slideshow());
+        assert!(viewer.key(Action::Spread, false, &ctx, |_, _| unreachable!()));
+        assert_eq!(viewer.visible(), 0..1);
+        assert!(viewer.advance_slideshow());
+        assert_eq!(viewer.visible(), 1..2);
+
+        // Single video album: shuffle keeps single-video replay and error-hold semantics.
+        let single_vid = tempfile::tempdir()?;
+        std::fs::write(single_vid.path().join("clip.mp4"), [])?;
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(single_vid.path(), false)?,
+            Config {
+                slideshow_shuffle: true,
+                ..Config::default()
+            },
+        )?;
+        assert!(viewer.key(Action::Slideshow, false, &ctx, |_, _| unreachable!()));
+        let now = Instant::now();
+        let delay = Duration::from_secs(3);
+        let single = viewer.visible().len() == viewer.album.pages().len();
+        assert!(single);
+        let slide = viewer.slideshow.as_mut().unwrap();
+        assert_eq!(
+            slide.step(
+                now,
+                delay,
+                SlideContent::video(&VideoStatus::Ended, || true),
+                single
+            ),
+            SlideStep::Wait
+        );
+        assert_eq!(
+            slide.step(
+                now,
+                delay,
+                SlideContent::video(&VideoStatus::Ended, || false),
+                single
+            ),
+            SlideStep::Replay
+        );
+        assert_eq!(
+            slide.step(
+                now,
+                delay,
+                SlideContent::video(&VideoStatus::Error("decode failed".into()), || false),
+                single
+            ),
+            SlideStep::Wait
+        );
         Ok(())
     }
 }

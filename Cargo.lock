@@ -3148,7 +3148,7 @@ dependencies = [
  "arboard",
  "cc",
  "clap",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "eframe",
  "fastrand",
  "gdkx11",

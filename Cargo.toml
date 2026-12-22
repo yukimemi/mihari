@@ -31,7 +31,7 @@ roxmltree = "0.21.3"
 self_update = { version = "1.4.0", default-features = false, features = ["reqwest", "rustls", "archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27"
-teravars = { version = "0.13.0", features = ["merge"] }
+teravars = { version = "0.14.0", features = ["merge"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "sync"] }
 toml = "1.2.3"
 url = "2.5.9"

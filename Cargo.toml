@@ -41,7 +41,7 @@ zip = { version = "=9.10.0", default-features = false, features = ["deflate-flat
 alhazen-core = { version = "=0.9.1", default-features = false, features = ["nvdec", "vaapi"] }
 gdkx11 = { version = "0.19", optional = true }
 gtk = { version = "0.19", optional = true }
-libc = "0.2.191"
+libc = "0.2.192"
 libloading = "0.9.1"
 tiny_http = { version = "0.12", optional = true }
 tokio = { version = "1.54.2", features = ["process", "time"] }

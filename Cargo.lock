@@ -42,9 +42,9 @@ dependencies = [
 
 [[package]]
 name = "alhazen-core"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af949f399bf1cb3e6c0fc091390819d65b8f5176269e2554c1b0594e11ef527d"
+checksum = "5d2219cb1b2d8999a7fd3437f1d046b32b82b253adc7c50124e3348601dcd8d2"
 dependencies = [
  "chardetng",
  "claxon",

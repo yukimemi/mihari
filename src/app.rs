@@ -2399,6 +2399,74 @@ mod tests {
     }
 
     #[test]
+    fn gallery_preview_keyboard_navigation_and_dismissal() -> anyhow::Result<()> {
+        use egui::Key;
+
+        let folder = tempfile::tempdir()?;
+        let image = image::RgbImage::new(13, 7);
+        for index in 0..4 {
+            image.save(folder.path().join(format!("{index}.png")))?;
+        }
+        let ctx = Context::default();
+        let mut viewer = Viewer::new(
+            ctx.clone(),
+            Album::open(folder.path(), false)?,
+            Config::default(),
+        )?;
+        viewer.thumbnail_size = 160;
+        viewer.enter_gallery(&ctx);
+        let tap = |viewer: &mut Viewer, key| {
+            let input = egui::RawInput {
+                // Two columns so both horizontal and vertical navigation can move.
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400., 300.),
+                )),
+                events: [true, false]
+                    .into_iter()
+                    .map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                viewer.step_logic(ui.ctx(), |_, _| panic!("unexpected file dialog"));
+            })
+            .textures_delta
+            .clear();
+        };
+
+        tap(&mut viewer, Key::P);
+        assert!(viewer.gallery.as_ref().unwrap().preview);
+        for (key, expected) in [(Key::L, 1), (Key::J, 3), (Key::H, 2), (Key::K, 0)] {
+            tap(&mut viewer, key);
+            let gallery = viewer.gallery.as_ref().unwrap();
+            assert!(gallery.preview);
+            assert_eq!(gallery.current(4), Some(expected), "{key:?}");
+            assert_eq!(viewer.album.active(), 0);
+        }
+
+        tap(&mut viewer, Key::Escape);
+        assert!(!viewer.gallery.as_ref().unwrap().preview);
+        tap(&mut viewer, Key::P);
+        tap(&mut viewer, Key::J);
+        tap(&mut viewer, Key::Enter);
+        assert!(viewer.gallery.is_none());
+        assert_eq!(viewer.album.active(), 2);
+
+        viewer.enter_gallery(&ctx);
+        assert_eq!(viewer.gallery.as_ref().unwrap().current(4), Some(2));
+        tap(&mut viewer, Key::Escape);
+        assert!(viewer.gallery.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn gallery_preview_rapid_navigation_loads_final_selection() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         for (index, width) in [13, 23, 33].into_iter().enumerate() {

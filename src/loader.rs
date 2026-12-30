@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead, Cursor, Seek},
+    io::{self, BufRead, Cursor, Read, Seek},
     ops::Range,
     sync::{
         Arc,
@@ -12,8 +12,8 @@ use std::{
 
 use eframe::egui;
 use image::{
-    DynamicImage, ImageDecoder, ImageError, ImageReader, Limits,
-    error::{ParameterError, ParameterErrorKind},
+    DynamicImage, ImageDecoder, ImageError, ImageReader, Limits, RgbaImage,
+    error::{DecodingError, ImageFormatHint, ParameterError, ParameterErrorKind},
 };
 use jxl_oxide::integration::JxlDecoder;
 
@@ -21,6 +21,7 @@ use crate::album::{Album, PageKind, PageSource};
 
 const MAX_TEXTURE_SIDE: usize = 4096;
 const MAX_TEXTURE_PIXELS: u64 = 8 * 1024 * 1024;
+const MAX_THUMBNAIL_ALLOC: u64 = 256 * 1024 * 1024;
 
 struct Job {
     source: PageSource,
@@ -268,6 +269,37 @@ fn decode_source(
     }
 }
 
+pub(crate) enum Content<R: BufRead + Seek> {
+    Heif(R),
+    Other(ImageReader<R>),
+}
+
+/// Separates HEIC/HEIF, which `image` cannot decode, by content: HEIC photos are often renamed
+/// to `.jpg`, and exported JPEGs often keep the `.heic` name.
+pub(crate) fn detect_heif<R: BufRead + Seek>(reader: ImageReader<R>) -> io::Result<Content<R>> {
+    let format = reader.format();
+    let mut inner = reader.into_inner();
+    // The zero is the top byte of the box size; without it a PNM comment can look like `ftyp`.
+    if matches!(inner.fill_buf()?, [0, _, _, _, b'f', b't', b'y', b'p', ..]) {
+        return Ok(Content::Heif(inner));
+    }
+    let mut reader = ImageReader::new(inner);
+    if let Some(format) = format {
+        reader.set_format(format);
+    }
+    Ok(Content::Other(reader))
+}
+
+pub(crate) fn heif_error(error: heifer::ReadError) -> ImageError {
+    match error {
+        heifer::ReadError::Io(error) => ImageError::IoError(error),
+        error => ImageError::Decoding(DecodingError::new(
+            ImageFormatHint::Name("HEIF".into()),
+            error,
+        )),
+    }
+}
+
 fn decode_reader(
     reader: ImageReader<impl BufRead + Seek>,
     jpeg_xl: bool,
@@ -276,20 +308,54 @@ fn decode_reader(
 ) -> image::ImageResult<DynamicImage> {
     if jpeg_xl {
         // JPEG XL decoding already applies the codestream orientation.
-        decode_image(
+        return decode_image(
             JxlDecoder::new(reader.into_inner())?,
             max_side,
             false,
             thumbnail,
-        )
-    } else {
-        decode_image(
+        );
+    }
+    match detect_heif(reader)? {
+        Content::Heif(reader) => decode_heif(reader, max_side, thumbnail),
+        Content::Other(reader) => decode_image(
             reader.with_guessed_format()?.into_decoder()?,
             max_side,
             true,
             thumbnail,
-        )
+        ),
     }
+}
+
+/// Decodes to sRGB with the container's crop, rotation and mirroring applied; the Exif
+/// orientation of a HEIF file is informative only and must not be applied on top.
+fn decode_heif(
+    reader: impl Read + Seek,
+    max_side: Option<u32>,
+    thumbnail: bool,
+) -> image::ImageResult<DynamicImage> {
+    let max_alloc = if thumbnail {
+        Some(MAX_THUMBNAIL_ALLOC)
+    } else {
+        Limits::default().max_alloc
+    };
+    let options = heifer::Options::new()
+        .with_max_memory_bytes(max_alloc.unwrap_or(0))
+        .with_fallback_to_coded_color(true);
+    let image = match max_side {
+        // Averages tiles straight into the thumbnail instead of assembling the full photo.
+        Some(side) if thumbnail => heifer::decode_reader_preview_rgba8(
+            reader,
+            &heifer::PreviewOptions::new(side, side).with_decode_options(options),
+        ),
+        _ => heifer::decode_reader_srgb_rgba8(reader, &options),
+    }
+    .map_err(heif_error)?;
+    let image = RgbaImage::from_raw(image.width, image.height, image.data).ok_or_else(|| {
+        ImageError::Parameter(ParameterError::from_kind(
+            ParameterErrorKind::DimensionMismatch,
+        ))
+    })?;
+    Ok(fit_texture(image.into(), max_side))
 }
 
 fn decode_image(
@@ -307,7 +373,7 @@ fn decode_image(
     // Match ImageReader::decode's allocation accounting while retaining access to metadata.
     let mut limits = Limits::default();
     if thumbnail {
-        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_alloc = Some(MAX_THUMBNAIL_ALLOC);
     }
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
@@ -316,9 +382,16 @@ fn decode_image(
     } else {
         None
     };
-    let mut image = DynamicImage::from_decoder(decoder)?;
-
     // Both limits are invariant under rotation, so reduce the buffer before transforming it.
+    let mut image = fit_texture(DynamicImage::from_decoder(decoder)?, max_side);
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    Ok(image)
+}
+
+fn fit_texture(image: DynamicImage, max_side: Option<u32>) -> DynamicImage {
+    let (width, height) = (image.width(), image.height());
     let pixels = u64::from(width) * u64::from(height);
     if let Some(max_side) = max_side
         && (width > max_side || height > max_side || pixels > MAX_TEXTURE_PIXELS)
@@ -326,12 +399,9 @@ fn decode_image(
         let scale = (f64::from(max_side) / f64::from(width.max(height)))
             .min((MAX_TEXTURE_PIXELS as f64 / pixels as f64).sqrt());
         let scaled = |side| (f64::from(side) * scale).floor().max(1.0) as u32;
-        image = image.thumbnail_exact(scaled(width), scaled(height));
+        return image.thumbnail_exact(scaled(width), scaled(height));
     }
-    if let Some(orientation) = orientation {
-        image.apply_orientation(orientation);
-    }
-    Ok(image)
+    image
 }
 
 fn color_image(image: DynamicImage) -> egui::ColorImage {
@@ -407,6 +477,46 @@ mod tests {
 
         let image = decode_reader(ImageReader::new(Cursor::new(bytes)), false, None, false)?;
         assert_eq!((image.width(), image.height()), (5, 12));
+        Ok(())
+    }
+
+    #[test]
+    fn heic_uses_container_rotation_and_srgb_even_when_renamed() -> image::ImageResult<()> {
+        // 12×5 coded pixels, red then blue in Display P3, turned 90° clockwise by the container
+        // and carrying the matching Exif orientation, which must not turn them again.
+        let bytes: &[u8] = include_bytes!("testdata/rotated-p3.heic");
+        let renamed = || ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Jpeg);
+        let image = decode_reader(renamed(), false, None, false)?.into_rgba8();
+        assert_eq!(image.dimensions(), (5, 12));
+        // P3 (200, 40, 40) lies outside sRGB: red rises and green clips.
+        let [red, green, _, alpha] = image.get_pixel(0, 0).0;
+        assert!(red > 210 && green < 20, "{red} {green}");
+        assert_eq!(alpha, 255);
+        assert!(image.get_pixel(4, 11).0[2] > 190);
+
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        for other in [
+            png.into_inner(),
+            b"P6\n#ftyp\n1 1\n255\n\x01\x02\x03".to_vec(),
+        ] {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("exported.heic");
+            std::fs::write(&path, other)?;
+            decode_original(PageSource::File(path), false)?;
+        }
+
+        let preview = decode_reader(renamed(), false, Some(6), true)?;
+        assert_eq!((preview.width(), preview.height()), (3, 6));
+        assert!(
+            decode_reader(
+                ImageReader::new(Cursor::new(&bytes[..300])),
+                false,
+                None,
+                false
+            )
+            .is_err()
+        );
         Ok(())
     }
 

@@ -11,8 +11,8 @@ use zip::{ZipArchive, read::ZipReadOptions};
 use crate::epub::{ArchiveReader, IndexedArchive};
 
 pub(crate) const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jxl", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "pbm", "pgm", "ppm",
-    "pam", "pnm",
+    "jpg", "jpeg", "jxl", "heic", "heif", "hif", "png", "webp", "gif", "bmp", "tif", "tiff", "ico",
+    "pbm", "pgm", "ppm", "pam", "pnm",
 ];
 // Local video containers supported by alhazen-core's native demuxers.
 pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts"];

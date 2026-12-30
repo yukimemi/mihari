@@ -344,6 +344,8 @@ fn raster_media_type(mime: &str) -> bool {
             | "image/gif"
             | "image/webp"
             | "image/jxl"
+            | "image/heic"
+            | "image/heif"
             | "image/bmp"
             | "image/x-ms-bmp"
             | "image/tiff"

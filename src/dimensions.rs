@@ -178,6 +178,11 @@ fn from_reader(
     let reader = match detect_heif(reader)? {
         Content::Heif(reader) => {
             let info = heifer::read_info_reader(reader).map_err(heif_error)?;
+            // The decoder shows only a primary image, never frames of a bare sequence.
+            if !info.has_primary_image {
+                let error = heifer::Error::Unsupported("HEIF without a primary image".into());
+                return Err(heif_error(error.into()));
+            }
             return Ok([info.width, info.height]);
         }
         Content::Other(reader) => reader,

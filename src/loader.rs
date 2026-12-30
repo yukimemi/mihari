@@ -279,7 +279,8 @@ pub(crate) enum Content<R: BufRead + Seek> {
 pub(crate) fn detect_heif<R: BufRead + Seek>(reader: ImageReader<R>) -> io::Result<Content<R>> {
     let format = reader.format();
     let mut inner = reader.into_inner();
-    if inner.fill_buf()?.get(4..8) == Some(b"ftyp") {
+    // The zero is the top byte of the box size; without it a PNM comment can look like `ftyp`.
+    if matches!(inner.fill_buf()?, [0, _, _, _, b'f', b't', b'y', b'p', ..]) {
         return Ok(Content::Heif(inner));
     }
     let mut reader = ImageReader::new(inner);
@@ -492,6 +493,18 @@ mod tests {
         assert!(red > 210 && green < 20, "{red} {green}");
         assert_eq!(alpha, 255);
         assert!(image.get_pixel(4, 11).0[2] > 190);
+
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        for other in [
+            png.into_inner(),
+            b"P6\n#ftyp\n1 1\n255\n\x01\x02\x03".to_vec(),
+        ] {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("exported.heic");
+            std::fs::write(&path, other)?;
+            decode_original(PageSource::File(path), false)?;
+        }
 
         let preview = decode_reader(renamed(), false, Some(6), true)?;
         assert_eq!((preview.width(), preview.height()), (3, 6));

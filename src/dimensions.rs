@@ -12,7 +12,10 @@ use eframe::egui;
 use image::{ImageDecoder, ImageReader, metadata::Orientation};
 use jxl_oxide::integration::JxlDecoder;
 
-use crate::album::{Album, PageKind, PageSource};
+use crate::{
+    album::{Album, PageKind, PageSource},
+    loader::{Content, detect_heif, heif_error},
+};
 
 /// Upper bound on queued requests; each frame replaces the queue.
 const MAX_QUEUED: usize = 512;
@@ -151,7 +154,7 @@ fn worker(
     }
 }
 
-/// Displayed size of an image (EXIF rotation applied) without decoding its pixels.
+/// Displayed size of an image (rotation applied) without decoding its pixels.
 pub(crate) fn read_dimensions(source: PageSource, jpeg_xl: bool) -> image::ImageResult<[u32; 2]> {
     match source {
         PageSource::File(path) => from_reader(ImageReader::open(path)?, jpeg_xl),
@@ -172,6 +175,13 @@ fn from_reader(
         let (width, height) = JxlDecoder::new(reader.into_inner())?.dimensions();
         return Ok([width, height]);
     }
+    let reader = match detect_heif(reader)? {
+        Content::Heif(reader) => {
+            let info = heifer::read_info_reader(reader).map_err(heif_error)?;
+            return Ok([info.width, info.height]);
+        }
+        Content::Other(reader) => reader,
+    };
     let mut decoder = reader.with_guessed_format()?.into_decoder()?;
     let (width, height) = decoder.dimensions();
     Ok(
@@ -245,6 +255,16 @@ mod tests {
         assert_eq!(
             from_reader(ImageReader::new(Cursor::new(bytes)), true)?,
             [12, 5]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn heic_dimensions_apply_container_rotation_once() -> image::ImageResult<()> {
+        let bytes: &[u8] = include_bytes!("testdata/rotated-p3.heic");
+        assert_eq!(
+            from_reader(ImageReader::new(Cursor::new(bytes)), false)?,
+            [5, 12]
         );
         Ok(())
     }

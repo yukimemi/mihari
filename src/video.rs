@@ -1734,19 +1734,9 @@ mod tests {
         resume.send(())?;
         wait_for(|| {
             playback.poll();
-            playback
-                .mailbox
-                .state
-                .lock()
-                .unwrap()
-                .output
-                .frame
-                .is_some()
+            matches!(playback.status(), VideoStatus::Paused | VideoStatus::Ended)
+                && playback.has_pending_frame()
         });
-        assert!(matches!(
-            playback.status(),
-            VideoStatus::Paused | VideoStatus::Ended
-        ));
         Ok(())
     }
 

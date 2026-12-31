@@ -44,13 +44,13 @@ gdkx11 = { version = "0.19", optional = true }
 gtk = { version = "0.19", optional = true }
 libc = "0.2.192"
 libloading = "0.9.1"
-tiny_http = { version = "0.12", optional = true }
+tiny_http = { version = "0.12.2", optional = true }
 tokio = { version = "1.55.1", features = ["process", "time"] }
 wry = { version = "0.58.2", optional = true, default-features = false, features = ["os-webview", "x11"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard"] }
-tiny_http = "0.12"
+tiny_http = "0.12.2"
 wry = { version = "0.58.2", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1519,6 +1519,7 @@ mod tests {
         first: bool,
         first_pts: Duration,
         tail: Option<Duration>,
+        tail_sent: bool,
     }
 
     impl Default for TestVideo {
@@ -1534,6 +1535,7 @@ mod tests {
                 first: true,
                 first_pts: Duration::ZERO,
                 tail: None,
+                tail_sent: false,
             }
         }
     }
@@ -1556,8 +1558,10 @@ mod tests {
             }
             let pts = if std::mem::take(&mut self.first) {
                 Some(self.first_pts)
+            } else if !std::mem::replace(&mut self.tail_sent, true) {
+                self.tail
             } else {
-                self.tail.take()
+                None
             };
             Ok(pts.map(|pts| Packet {
                 stream: 1,
@@ -1571,6 +1575,7 @@ mod tests {
         fn seek(&mut self, target: Duration) -> alhazen_core::Result<Duration> {
             self.read_gate = self.seek_gate.take();
             self.first = true;
+            self.tail_sent = false;
             Ok(target)
         }
     }
@@ -1888,20 +1893,35 @@ mod tests {
         )?;
         assert!(player.has_audio());
         player.play();
+        // Loaded CI machines play this slower than real time, so limit the wait for each new
+        // picture rather than for the whole clip.
+        const STALL_TIMEOUT: Duration = Duration::from_secs(4);
         let mut last_frame = Duration::ZERO;
-        wait_for(|| {
+        let mut deadline = Instant::now() + STALL_TIMEOUT;
+        loop {
             let _ = device.pull(960);
-            if let Some(frame) = player.current_frame() {
+            if let Some(frame) = player.current_frame()
+                && frame.pts() > last_frame
+            {
                 last_frame = frame.pts();
+                deadline = Instant::now() + STALL_TIMEOUT;
             }
             let state = player.state();
             assert!(!matches!(state, PlayerState::Error(_)), "{state:?}");
+            let position = player.position();
             if expect_eof {
-                state == PlayerState::Ended
-            } else {
-                player.position() >= Duration::from_millis(2400)
+                if state == PlayerState::Ended {
+                    break;
+                }
+            } else if position >= Duration::from_millis(2400) {
+                break;
             }
-        });
+            assert!(
+                Instant::now() < deadline,
+                "playback stalled: {state:?} at {position:?}, last picture {last_frame:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         if expect_eof {
             assert!(last_frame >= Duration::from_millis(2400), "{last_frame:?}");
         }
